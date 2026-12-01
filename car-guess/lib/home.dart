@@ -93,7 +93,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
                 child: Text(
                   canStart
-                      ? 'اخترت ${selected.length} براند، فيها $modelCount موديلًا.'
+                      ? 'اخترت ${brands.where((b) => selected.contains(b.key)).length} براند، فيها $modelCount موديلًا.'
                       : 'اختر براندات أكثر (تحتاج اللعبة إلى أربعة موديلات على الأقل).',
                   style: TextStyle(color: canStart ? C.muted : C.red),
                 ),

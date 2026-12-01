@@ -103,7 +103,6 @@ class _GameScreenState extends State<GameScreen> {
   T _pick<T>(List<T> l) => l[rng.nextInt(l.length)];
 
   Future<RoundData> _loadRound() async {
-    Object? lastError;
     for (var attempt = 0; attempt < 8; attempt++) {
       var candidates = pool.where((m) => !usedModels.contains(m.id)).toList();
       if (candidates.isEmpty) {
@@ -112,53 +111,42 @@ class _GameScreenState extends State<GameScreen> {
       }
       final car = _pick(candidates);
       usedModels.add(car.id);
-      List<WikiImage> imgs;
-      try {
-        imgs = (await Wiki.carImages(car)).where((i) => !usedImages.contains(i.url)).toList();
-      } catch (e) {
-        lastError = e;
-        continue;
-      }
-      if (imgs.isEmpty) continue;
-      final withYear = imgs.where((i) => i.year != null && i.year! >= car.from && i.year! <= car.lastYear).toList();
-      if (withYear.isEmpty && attempt < 5) continue;
-      final list = withYear.isNotEmpty ? withYear : imgs;
-      list.shuffle(rng);
+      final imgs = [
+        for (final g in car.gens)
+          for (final f in g.images)
+            if (!usedImages.contains(f)) WikiImage(f, g),
+      ]..shuffle(rng);
       WikiImage? img;
-      for (final candidate in list.take(3)) {
+      for (final candidate in imgs.take(3)) {
         if (await _warm(candidate.url)) {
           img = candidate;
           break;
         }
       }
       if (img == null) continue;
-      usedImages.add(img.url);
+      usedImages.add(img.file);
 
       CarPart? part;
       WikiImage? partImg;
       for (var p = 0; p < 4 && partImg == null; p++) {
-        var partPool = parts.where((x) => !usedParts.contains(x.ar)).toList();
+        var partPool = parts.where((x) => !usedParts.contains(x.ar) && x.images.isNotEmpty).toList();
         if (partPool.isEmpty) {
           usedParts.clear();
-          partPool = [...parts];
+          partPool = parts.where((x) => x.images.isNotEmpty).toList();
         }
+        if (partPool.isEmpty) break;
         final cand = _pick(partPool);
         usedParts.add(cand.ar);
-        try {
-          final pimgs = (await Wiki.partImages(cand)).where((i) => !usedImages.contains(i.url)).take(15).toList();
-          if (pimgs.isEmpty) continue;
-          final pi = _pick(pimgs);
-          if (await _warm(pi.url)) {
-            part = cand;
-            partImg = pi;
-            usedImages.add(pi.url);
-          }
-        } catch (_) {}
+        final pi = WikiImage(_pick(cand.images));
+        if (await _warm(pi.url)) {
+          part = cand;
+          partImg = pi;
+        }
       }
       final focus = Alignment(rng.nextDouble() * 1.4 - 0.7, rng.nextDouble() * 1.0 - 0.5);
       return RoundData(car, img, part, partImg, focus);
     }
-    throw lastError ?? Exception('no images');
+    throw Exception('no images');
   }
 
   Future<void> _beginRound() async {
@@ -218,7 +206,7 @@ class _GameScreenState extends State<GameScreen> {
         options = [d.part!.ar, ...others.take(optionCount - 1).map((p) => p.ar)]..shuffle(rng);
       } else {
         yearMin = d.car.from;
-        yearMax = d.car.lastYear;
+        yearMax = max(d.car.lastYear, yearMin + 1);
         yearValue = ((yearMin + yearMax) / 2).round();
       }
     });
@@ -265,8 +253,9 @@ class _GameScreenState extends State<GameScreen> {
 
   void _answerYear() {
     if (answered) return;
-    final real = data!.carImg.year!;
-    final diff = (yearValue - real).abs();
+    final g = data!.carImg.gen!;
+    // الإجابة صحيحة إذا كانت السنة ضمن سنوات إنتاج هذا الجيل
+    final diff = yearValue < g.from ? g.from - yearValue : (yearValue > g.to ? yearValue - g.to : 0);
     final pts = switch (diff) {
       0 => 150,
       1 => 100,
@@ -275,13 +264,13 @@ class _GameScreenState extends State<GameScreen> {
       4 || 5 => 20,
       _ => 0,
     };
-    if (diff <= 2) okYear++;
+    if (diff == 0) okYear++;
     final n = diff == 0
-        ? 'إصابة دقيقة!'
+        ? 'صحيح! السنة ضمن سنوات هذا الجيل.'
         : pts > 0
-        ? 'قريب، الفرق $diff ${diff <= 10 && diff > 2 ? 'سنوات' : 'سنة'}.'
-        : 'بعيد، الفرق $diff سنة.';
-    _finish(diff <= 2, pts, extraNote: n);
+        ? 'قريب، تبعد $diff ${diff > 2 ? 'سنوات' : 'سنة'} عن سنوات الجيل.'
+        : 'بعيد، تبعد $diff سنة عن سنوات الجيل.';
+    _finish(diff == 0, pts, extraNote: n);
   }
 
   void _useHint() {
@@ -291,11 +280,9 @@ class _GameScreenState extends State<GameScreen> {
       hints--;
       hintUsed = true;
       if (stage == Stage.year) {
-        final real = d.carImg.year!;
-        final lo = max(d.car.from, real - rng.nextInt(5));
-        yearMin = lo;
-        yearMax = min(d.car.lastYear, lo + 7);
-        if (yearMax - yearMin < 3) yearMin = max(d.car.from, yearMax - 7);
+        final g = d.carImg.gen!;
+        yearMin = max(d.car.from, g.from - 1 - rng.nextInt(3));
+        yearMax = max(yearMin + 1, min(d.car.lastYear, g.to + 1 + rng.nextInt(3)));
         yearValue = yearValue.clamp(yearMin, yearMax);
       } else {
         final correctLabel = stage == Stage.name ? d.car.id : d.part!.ar;
@@ -311,7 +298,7 @@ class _GameScreenState extends State<GameScreen> {
   Future<void> _next() async {
     final d = data!;
     if (lives <= 0) return _end();
-    if (stage == Stage.name && d.carImg.year != null) return _startStage(Stage.year);
+    if (stage == Stage.name && d.carImg.gen != null) return _startStage(Stage.year);
     if ((stage == Stage.name || stage == Stage.year) && d.partImg != null) return _startStage(Stage.part);
     if (round >= totalRounds) return _end();
     round++;
@@ -477,10 +464,10 @@ class _GameScreenState extends State<GameScreen> {
     final d = data!;
     final (IconData icon, String title) = switch (stage) {
       Stage.name => (Icons.blur_on_rounded, 'ما اسم هذه السيارة؟'),
-      Stage.year => (Icons.calendar_month_rounded, 'في أي سنة صُنع موديل هذه ${brandOf(d.car).ar} ${d.car.ar}؟'),
+      Stage.year => (Icons.calendar_month_rounded, 'في أي سنة صُنعت هذه ${brandOf(d.car).ar} ${d.car.ar}؟'),
       Stage.part => (Icons.build_rounded, 'ما اسم هذه القطعة؟'),
     };
-    final steps = [Stage.name, if (d.carImg.year != null) Stage.year, if (d.partImg != null) Stage.part];
+    final steps = [Stage.name, if (d.carImg.gen != null) Stage.year, if (d.partImg != null) Stage.part];
     return Row(
       children: [
         Icon(icon, color: C.red),
@@ -661,7 +648,7 @@ class _GameScreenState extends State<GameScreen> {
   }
 
   Widget _yearPicker() {
-    final real = data!.carImg.year;
+    final g = data!.carImg.gen;
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
       decoration: BoxDecoration(
@@ -703,9 +690,9 @@ class _GameScreenState extends State<GameScreen> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text('$yearMin', style: const TextStyle(color: C.muted)),
-              if (answered && real != null)
+              if (answered && g != null)
                 Text(
-                  'الصحيح: $real',
+                  'الصحيح: ${g.from}–${g.to}',
                   style: const TextStyle(color: C.green, fontWeight: FontWeight.w700),
                 ),
               Text('$yearMax', style: const TextStyle(color: C.muted)),
@@ -723,7 +710,7 @@ class _GameScreenState extends State<GameScreen> {
   Widget _hintButton() {
     final text = switch (stage) {
       Stage.name => 'تلميح: احذف نصف الخيارات ووضّح الصورة',
-      Stage.year => 'تلميح: ضيّق المدى إلى ثماني سنوات',
+      Stage.year => 'تلميح: ضيّق المدى حول سنوات الجيل',
       Stage.part => 'تلميح: احذف نصف الخيارات واعرض وظيفة القطعة',
     };
     return Column(
@@ -749,7 +736,7 @@ class _GameScreenState extends State<GameScreen> {
     final d = data!;
     final String answerLine = switch (stage) {
       Stage.name => '${brandOf(d.car).ar} ${d.car.ar} (${brandOf(d.car).en} ${d.car.en})',
-      Stage.year => 'سنة الموديل ${d.carImg.year}',
+      Stage.year => 'هذا الجيل (${d.carImg.gen!.code}) صُنع من ${d.carImg.gen!.from} إلى ${d.carImg.gen!.to}',
       Stage.part => d.part!.ar,
     };
     final last =
@@ -757,7 +744,7 @@ class _GameScreenState extends State<GameScreen> {
         (round >= totalRounds &&
             (stage == Stage.part ||
                 (stage == Stage.year && d.partImg == null) ||
-                (stage == Stage.name && d.carImg.year == null && d.partImg == null)));
+                (stage == Stage.name && d.carImg.gen == null && d.partImg == null)));
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
