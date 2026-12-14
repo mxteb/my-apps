@@ -92,3 +92,23 @@ await cb(101, 'y:1');
 assert.equal(calls.filter((c) => c.method === 'answerCallbackQuery').at(-1).text, 'الطلب انتهى');
 
 console.log('ALL TESTS PASSED,', calls.length, 'telegram calls');
+
+// defaults: only BOT_TOKEN + DB given
+const { withDefaults } = await import('../src/worker.js');
+const d = await withDefaults({ DB, BOT_TOKEN: 'abc' }, 'https://wainah-bot.x.workers.dev');
+assert.equal(d.ADMIN_ID, '810323055');
+assert.equal(d.PUBLIC_URL, 'https://wainah-bot.x.workers.dev');
+assert.match(d.WEBHOOK_SECRET, /^[0-9a-f]{40}$/);
+// full fetch path through default export
+const worker = (await import('../src/worker.js')).default;
+const waits = [];
+const ctx = { waitUntil: (p) => waits.push(p) };
+let r = await worker.fetch(new Request('https://wainah-bot.x.workers.dev/setup'), { DB, BOT_TOKEN: 'abc' }, ctx);
+assert.match(await r.text(), /شغّال/);
+r = await worker.fetch(new Request('https://wainah-bot.x.workers.dev/webhook', { method: 'POST', body: '{}' }), { DB, BOT_TOKEN: 'abc' }, ctx);
+assert.equal(r.status, 403);
+r = await worker.fetch(new Request('https://wainah-bot.x.workers.dev/webhook', { method: 'POST', body: JSON.stringify({ message: { chat: { id: 777, type: 'private' }, from: { id: 777 }, text: '/start' } }), headers: { 'X-Telegram-Bot-Api-Secret-Token': d.WEBHOOK_SECRET } }), { DB, BOT_TOKEN: 'abc' }, ctx);
+assert.equal(r.status, 200);
+await Promise.all(waits);
+assert.match(last(777).text, /وينه/);
+console.log('DEFAULTS TESTS PASSED');

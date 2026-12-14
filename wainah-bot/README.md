@@ -13,7 +13,7 @@
 1. أنشئ البوت من @BotFather.
 2. أنشئ قاعدة D1 باسم `wainah-db` وطبّق `schema.sql`.
 3. ارفع `src/worker.js` مع ربط `DB` والمتغيرات `ADMIN_ID` و`PUBLIC_URL`، وجدولة كل 15 دقيقة.
-4. أضف الأسرار `BOT_TOKEN` و`WEBHOOK_SECRET` (لا ترفعها على GitHub).
+4. أضف السر `BOT_TOKEN` فقط. البقية لها قيم افتراضية (`ADMIN_ID` و`PUBLIC_URL` و`WEBHOOK_SECRET`)، والمتابعة تشتغل حتى بدون جدولة.
 5. افتح `PUBLIC_URL/setup` مرة وحدة لتفعيل الـ webhook (والجدولة تتأكد منه تلقائيًا).
 
 ## الاختبار

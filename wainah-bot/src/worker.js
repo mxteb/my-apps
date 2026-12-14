@@ -375,10 +375,36 @@ async function ensureWebhook(env) {
 }
 
 // ---------------------------------------------------------------- entry points
+// Only BOT_TOKEN (secret) and the DB binding are required; everything else has a default.
+const DEFAULT_ADMIN_ID = '810323055';
+async function withDefaults(env, origin) {
+  let secret = env.WEBHOOK_SECRET;
+  if (!secret && env.BOT_TOKEN) {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('wainah:' + env.BOT_TOKEN));
+    secret = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('').slice(0, 40);
+  }
+  return {
+    DB: env.DB,
+    BOT_TOKEN: env.BOT_TOKEN,
+    ADMIN_ID: env.ADMIN_ID || DEFAULT_ADMIN_ID,
+    PUBLIC_URL: env.PUBLIC_URL || origin || null,
+    WEBHOOK_SECRET: secret,
+  };
+}
+
+// Follow-ups also run from incoming updates, at most every 5 minutes, so a cron trigger is optional.
+async function maybeRunScheduled(env) {
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'last_run'").first();
+  if (row && now() - Number(row.value) < 300) return;
+  await env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_run', ?)").bind(String(now())).run();
+  await runScheduled(env);
+}
+
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, rawEnv, ctx) {
     const url = new URL(request.url);
-    if (!env.BOT_TOKEN) return new Response('BOT_TOKEN secret is not set yet', { status: 503 });
+    if (!rawEnv.BOT_TOKEN) return new Response('BOT_TOKEN secret is not set yet', { status: 503 });
+    const env = await withDefaults(rawEnv, url.origin);
 
     if (url.pathname === '/webhook' && request.method === 'POST') {
       if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== env.WEBHOOK_SECRET) {
@@ -386,6 +412,7 @@ export default {
       }
       const update = await request.json();
       ctx.waitUntil(handleUpdate(env, update).catch((e) => console.log('handler error', e && e.stack)));
+      ctx.waitUntil(maybeRunScheduled(env).catch((e) => console.log('followup error', e && e.stack)));
       return new Response('ok');
     }
     if (url.pathname === '/setup') {
@@ -394,9 +421,11 @@ export default {
     }
     return new Response('وينه؟ bot', { headers: { 'content-type': 'text/plain; charset=utf-8' } });
   },
-  async scheduled(event, env, ctx) {
+  async scheduled(event, rawEnv, ctx) {
+    if (!rawEnv.BOT_TOKEN) return;
+    const env = await withDefaults(rawEnv, null);
     ctx.waitUntil(runScheduled(env));
   },
 };
 
-export { handleUpdate, runScheduled };
+export { handleUpdate, runScheduled, withDefaults, maybeRunScheduled };
