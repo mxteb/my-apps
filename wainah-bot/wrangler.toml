@@ -1,0 +1,17 @@
+name = "wainah-bot"
+main = "src/worker.js"
+compatibility_date = "2025-12-01"
+
+[vars]
+ADMIN_ID = "810323055"
+# PUBLIC_URL = "https://wainah-bot.<subdomain>.workers.dev"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "wainah-db"
+database_id = "<set after creating the database>"
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+# Secrets (never commit): BOT_TOKEN, WEBHOOK_SECRET
