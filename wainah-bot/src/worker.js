@@ -12,7 +12,7 @@ const REVERIFY_EVERY_DAYS = 90;
 const REVERIFY_GRACE_DAYS = 7;
 const REVERIFY_MAX_MOVE_M = 150;
 // asleep: 0 = normal, 1 = paused for not answering, 2 = paused until location re-verified
-const RECEIVING = "status = 'active' AND COALESCE(asleep, 0) = 0 AND (paused_until IS NULL OR paused_until < ?)";
+const RECEIVING = "status = 'active' AND phone IS NOT NULL AND COALESCE(asleep, 0) = 0 AND (paused_until IS NULL OR paused_until < ?)";
 const STATE_TTL_SEC = 60 * 60;
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -66,12 +66,17 @@ const WELCOME =
   'صاحب محل؟ أرسل /shop عشان تسجّل محلك وتوصلك طلبات العملاء.\n' +
   'محلك مسجّل باسم غيرك؟ /claim — وللتواصل مع الإدارة: /support';
 
+const LEGACY_NOTICE =
+  'تحديث مهم 🔒 صار تسجيل المحلات يحتاج تأكيد: رقم الجوال، وصورة لوحة المحل، والموقع المباشر من داخل المحل.\n' +
+  'محلك ما يستقبل طلبات لين تأكده. أرسل /shop وكمّل الخطوات (دقيقتين).';
+
 const SHOP_HELP =
   'أنت مسجّل كمحل ✅\n' +
   '• لما يوصلك طلب، اضغط «✅ عندي» واكتب السعر، أو «❌ ما عندي».\n' +
   '• وإذا جاك زبون يدوّر شي ما عندك: أرسل صورته أو اسمه هنا، ونسأل باقي المحلات عنك.\n' +
   '• مسكّر؟ /close يوقف الطلبات، و/open يرجّعها.\n' +
-  '• تغيير اسم المحل: /rename (مع صورة اللوحة الجديدة).';
+  '• تغيير اسم المحل: /rename (مع صورة اللوحة الجديدة).\n' +
+  '• حذف حسابك وبياناتك: /delete';
 
 const ADMIN_HELP =
   'أوامر المدير:\n' +
@@ -79,7 +84,7 @@ const ADMIN_HELP =
   '/shops — قائمة المحلات\n' +
   '/block رقم — حظر محل أو مستخدم، و/unblock رقم لفك الحظر\n' +
   '/zone — منطقة قبول المحلات (أرسل موقعك بعدها)\n' +
-  '/reply رقم نص — رد على رسالة دعم\n' +
+  'رسائل الدعم: اضغط «رد» على الرسالة واكتب ردك (أو /reply نص للرد على آخر رسالة)\n' +
   '/log — آخر الأحداث (تسجيل، حظر، اعتراضات)\n' +
   '/export — ملف CSV بكل الطلبات\n' +
   '/broadcast نص — رسالة لكل المحلات النشطة\n' +
@@ -98,10 +103,17 @@ async function handleUpdate(env, update) {
     return send(env, chatId, 'تم الإلغاء.', removeKb);
   }
 
+  // Admin answers a support message by simply replying to it in Telegram.
+  if (isAdmin(env, chatId) && msg.reply_to_message && text && !text.startsWith('/')) {
+    const to = await supportTarget(env, msg.reply_to_message);
+    if (to) return adminReply(env, chatId, to, text);
+  }
+
   if (text.startsWith('/start')) {
     await clearState(env, chatId);
     if (text.includes('shop')) return startShopSignup(env, msg);
     const shop = await getShop(env, chatId);
+    if (shop && shop.status === 'active' && !shop.phone) return send(env, chatId, LEGACY_NOTICE);
     if (shop && shop.status === 'active') return send(env, chatId, SHOP_HELP);
     return send(env, chatId, WELCOME);
   }
@@ -118,6 +130,11 @@ async function handleUpdate(env, update) {
     return send(env, chatId, 'وش الاسم الجديد للمحل؟ (بعدها بنطلب صورة اللوحة الجديدة)');
   }
   if (text === '/claim') { await clearState(env, chatId); return startShopSignup(env, msg, true); }
+  if (text === '/delete') {
+    await clearState(env, chatId);
+    return send(env, chatId, 'متأكد تبي تحذف حسابك وكل بياناتك (طلباتك، ردودك، وتسجيل المحل لو عندك)؟ ما نقدر نرجعها بعد الحذف.',
+      kb([[{ text: '🗑 احذف', callback_data: 'del:1' }, { text: 'لا، خلّه', callback_data: 'del:0' }]]));
+  }
   if (text.startsWith('/support') && isAdmin(env, chatId)) {
     return send(env, chatId, 'أنت المدير 👍 رسائل /support من الناس توصلك هنا، وترد عليها بـ /reply رقم_الحساب نص الرد.');
   }
@@ -125,8 +142,8 @@ async function handleUpdate(env, update) {
     await clearState(env, chatId);
     const body = text.replace('/support', '').trim();
     if (body) return supportStep(env, { ...msg, text: body });
-    await setState(env, chatId, 'support');
-    return send(env, chatId, 'اكتب رسالتك للإدارة (مشكلة، اعتراض، أو أي ملاحظة) وبنوصلها لهم:');
+    await setState(env, chatId, 'support', { n: 0 });
+    return send(env, chatId, 'اكتب رسالتك للإدارة (مشكلة، اعتراض، أو أي ملاحظة) وبنوصلها لهم. تقدر ترسل أكثر من رسالة، ولما تخلص أرسل /cancel');
   }
   if (text === '/help') {
     await clearState(env, chatId);
@@ -145,13 +162,23 @@ async function handleUpdate(env, update) {
   if (state) {
     if (state.kind === 'shop_name') return shopNameStep(env, msg, state.data);
     if (state.kind === 'shop_sign') return shopSignStep(env, msg, state.data);
-    if (state.kind === 'support') return supportStep(env, msg);
+    if (state.kind === 'support') return supportStep(env, msg, state.data);
+    if (state.kind === 'admin_reply' && isAdmin(env, chatId)) {
+      await clearState(env, chatId);
+      if (!text) return send(env, chatId, 'اكتب الرد كنص.');
+      return adminReply(env, chatId, state.data.to, text);
+    }
     if (state.kind === 'rename_name') return renameNameStep(env, msg);
     if (state.kind === 'rename_sign') return renameSignStep(env, msg, state.data);
     if (state.kind === 'shop_phone') return shopPhoneStep(env, msg, state.data);
     if (state.kind === 'shop_loc') return shopLocStep(env, msg, state.data);
     if (state.kind === 'zone') return zoneStep(env, msg);
     if (state.kind === 'price') return priceStep(env, msg, state.data);
+  }
+
+  // A user replying to the admin's answer continues the support conversation.
+  if (!isAdmin(env, chatId) && (msg.reply_to_message?.text || '').startsWith('📩 رد من الإدارة')) {
+    return supportStep(env, msg, { n: 1 });
   }
 
   if (msg.location) {
@@ -249,13 +276,15 @@ function hasContactOrLink(t) {
 
 const TEXT_PROMPT =
   'Classify this short message sent to a phone-accessories marketplace bot (Arabic, Saudi dialect, or English). ' +
-  'Reply ONLY with JSON: {"inappropriate":bool}. inappropriate=true for profanity, insults, sexual content, threats, hate, or harassment. ' +
-  'Normal product names, prices, brands, and slang that is not offensive are fine.\nMessage: ';
+  'Reply ONLY with JSON: {"inappropriate":bool,"is_item_request":bool}. inappropriate=true for profanity, insults, sexual content, threats, hate, or harassment. ' +
+  'Normal product names, prices, brands, and slang that is not offensive are fine. ' +
+  'is_item_request=true if the message names or describes a product, part, accessory, device, or repair the person wants to find (even one word, e.g. a charger, a screen, a case). ' +
+  'is_item_request=false for greetings only, small talk, questions about the bot or its staff, complaints, or account requests.\nMessage: ';
 
 async function textCheck(env, text) {
   if (!env.AI) return null;
   try {
-    const out = await env.AI.run(VISION_MODEL, { messages: [{ role: 'user', content: TEXT_PROMPT + JSON.stringify(text) }], max_tokens: 30, temperature: 0 });
+    const out = await env.AI.run(VISION_MODEL, { messages: [{ role: 'user', content: TEXT_PROMPT + JSON.stringify(text) }], max_tokens: 60, temperature: 0 });
     const m = String(out?.response ?? out?.choices?.[0]?.message?.content ?? '').match(/\{[\s\S]*\}/);
     return m ? JSON.parse(m[0]) : null;
   } catch (e) {
@@ -363,7 +392,7 @@ async function startShopSignup(env, msg, claim = false) {
     return send(env, chatId, 'عندك اعتراض قيد المراجعة عند الإدارة ⏳');
   }
   const shop = await getShop(env, chatId);
-  if (shop && shop.status === 'active') return send(env, chatId, SHOP_HELP);
+  if (shop && shop.status === 'active' && shop.phone) return send(env, chatId, SHOP_HELP);
   if (shop && shop.status === 'blocked') return send(env, chatId, 'ما نقدر نسجّل هالحساب. تواصل معنا لو فيه خطأ.');
   if ((await signupFails(env, chatId)).n >= MAX_SIGNUP_FAILS_PER_DAY) {
     return send(env, chatId, 'حاولت كثير اليوم. جرّب بكرة إن شاء الله.');
@@ -543,28 +572,81 @@ async function renameSignStep(env, msg, data) {
 }
 
 // ---------------------------------------------------------------- support (user -> admin)
-const MAX_SUPPORT_PER_DAY = 3;
-async function supportStep(env, msg) {
+const MAX_SUPPORT_PER_DAY = 10;
+// Support stays open (until /cancel, another command, or STATE_TTL_SEC of silence) so follow-up
+// messages also reach the admin instead of becoming requests to the shops.
+async function supportStep(env, msg, data = {}) {
   const chatId = msg.chat.id;
-  await clearState(env, chatId);
   const body = (msg.text || msg.caption || '').trim().slice(0, 1500);
-  if (!body) return send(env, chatId, 'أرسل رسالتك كنص لو سمحت: /support نص الرسالة');
+  if (!body) return send(env, chatId, 'أرسل رسالتك كنص لو سمحت. ولما تخلص: /cancel');
   const key = `support:${chatId}:${new Date().toISOString().slice(0, 10)}`;
-  if ((await counter(env, key)) >= MAX_SUPPORT_PER_DAY) return send(env, chatId, 'وصلنا منك رسائل كثيرة اليوم، بنرد عليها إن شاء الله.');
+  if ((await counter(env, key)) >= MAX_SUPPORT_PER_DAY) {
+    await clearState(env, chatId);
+    return send(env, chatId, 'وصلنا منك رسائل كثيرة اليوم، بنرد عليها إن شاء الله.', removeKb);
+  }
   await bump(env, key);
+  const n = (data.n || 0) + 1;
+  await setState(env, chatId, 'support', { n });
   const shop = await getShop(env, chatId);
   const who = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || chatId;
-  await send(env, env.ADMIN_ID,
-    `📨 رسالة دعم من ${who}${msg.from?.username ? ' (@' + msg.from.username + ')' : ''} — ${chatId}${shop ? `\n🏪 ${shop.name} (${shop.status})` : ''}\n\n${body}\n\nللرد: /reply ${chatId} نص الرد`);
-  return send(env, chatId, 'وصلت رسالتك للإدارة ✅', removeKb);
+  const r = await send(env, env.ADMIN_ID,
+    `📨 رسالة دعم من ${who}${msg.from?.username ? ' (@' + msg.from.username + ')' : ''} — ${chatId}${shop ? `\n🏪 ${shop.name} (${shop.status})` : ''}\n\n${body}\n\n↩️ للرد: اضغط «رد» على هالرسالة واكتب ردك.`);
+  if (r && r.ok && r.result) await setMeta(env, `sup_msg:${r.result.message_id}`, chatId);
+  await setMeta(env, 'last_support_from', chatId);
+  if (n === 1) return send(env, chatId, 'وصلت رسالتك للإدارة ✅ تقدر تكمل كتابة هنا وتوصلهم، ولما تخلص أرسل /cancel');
+  return send(env, chatId, 'وصلت ✅');
+}
+
+const setMeta = (env, key, value) =>
+  env.DB.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').bind(key, String(value)).run();
+
+// Which account a replied-to admin message belongs to (support message the admin is answering).
+async function supportTarget(env, replied) {
+  const row = await env.DB.prepare('SELECT value FROM meta WHERE key = ?').bind(`sup_msg:${replied.message_id}`).first();
+  if (row) return Number(row.value);
+  const m = (replied.text || '').match(/^📨 رسالة دعم .*? — (\d+)/);
+  return m ? Number(m[1]) : null;
+}
+
+async function adminReply(env, adminId, to, text) {
+  const r = await send(env, to, `📩 رد من الإدارة:\n${text.trim()}\n\n(للرد اضغط «رد» على هالرسالة)`);
+  await audit(env, adminId, 'support_reply', to, text);
+  return send(env, adminId, r && r.ok ? 'وصل الرد ✅' : 'ما وصل الرد (يمكن الحساب قافل البوت).');
+}
+
+// ---------- delete my account (user's own request)
+async function deleteAccount(env, chatId, who) {
+  const db = env.DB;
+  const shop = await getShop(env, chatId);
+  await db.prepare('DELETE FROM offers WHERE shop_id = ? OR request_id IN (SELECT id FROM requests WHERE customer_id = ?)').bind(chatId, chatId).run();
+  await db.prepare('DELETE FROM requests WHERE customer_id = ?').bind(chatId).run();
+  await db.prepare('DELETE FROM state WHERE chat_id = ?').bind(chatId).run();
+  for (const k of ['last_req', 'signup_fail', 'claim']) await db.prepare('DELETE FROM meta WHERE key = ?').bind(`${k}:${chatId}`).run();
+  await db.prepare('DELETE FROM meta WHERE key LIKE ?').bind(`support:${chatId}:%`).run();
+  if (shop && shop.status === 'blocked') {
+    // A blocked account keeps only the block itself, so deleting can't be used to get around it.
+    await db.prepare(`UPDATE shops SET name = 'مستخدم محظور', username = NULL, maps_url = NULL, lat = NULL, lon = NULL, phone = NULL,
+      sign_text = NULL, sign_file_id = NULL, sign_unique_id = NULL WHERE chat_id = ?`).bind(chatId).run();
+  } else if (shop) {
+    await db.prepare('DELETE FROM shops WHERE chat_id = ?').bind(chatId).run();
+  }
+  await audit(env, chatId, 'account_deleted', chatId, shop ? 'shop' : 'customer');
+  await send(env, env.ADMIN_ID, `🗑 ${who} — ${chatId} حذف حسابه وبياناته${shop && shop.status !== 'blocked' ? ` (كان محل: ${shop.name})` : ''}.`);
 }
 
 // ---------------------------------------------------------------- requests
+const GREETING = /^(هاي|هلا|هلا والله|اهلا|أهلا|مرحبا|مرحبًا|السلام عليكم|السلام عليكم ورحمة الله|سلام|صباح الخير|مساء الخير|hi|hello|hey)[\s!.،؟?]*$/i;
+const NOT_ITEM_REPLY =
+  'هلا 👋 أنا أسأل محلات الجوالات عن القطعة اللي تدوّرها.\n' +
+  'اكتب اسمها (مثل: شاحن آيفون 20 واط) أو أرسل صورتها.\n' +
+  'ولو عندك سؤال أو مشكلة للإدارة: /support';
+
 async function createRequest(env, msg) {
   const chatId = msg.chat.id;
   const photo = msg.photo ? msg.photo[msg.photo.length - 1].file_id : null;
   const text = ((msg.caption || msg.text || '')).trim().slice(0, 500);
   if (!photo && text.length < 2) return send(env, chatId, 'اكتب اسم القطعة بشكل أوضح أو أرسل صورتها.');
+  if (!photo && GREETING.test(text)) return send(env, chatId, NOT_ITEM_REPLY);
 
   // Rate limits: no flooding the shops.
   if (!isAdmin(env, chatId)) {
@@ -579,6 +661,7 @@ async function createRequest(env, msg) {
     if (hasContactOrLink(text)) return send(env, chatId, 'اكتب اسم القطعة بس، بدون أرقام جوال أو روابط أو معرّفات 🙏');
     const t = await textCheck(env, text);
     if (t && t.inappropriate) return giveStrike(env, msg, 'نص');
+    if (!photo && t && t.is_item_request === false) return send(env, chatId, NOT_ITEM_REPLY);
   }
 
   // Every photo is checked by AI before it reaches any shop.
@@ -670,6 +753,15 @@ async function handleCallback(env, cq) {
   const clearButtons = () => cq.message && tg(env, 'editMessageReplyMarkup', {
     chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [] },
   });
+
+  if (action === 'del') {
+    await clearButtons();
+    if (!id) { await answer('تمام'); return send(env, chatId, 'ما حذفنا شي 👍'); }
+    await answer('تم');
+    const who = [cq.from.first_name, cq.from.last_name].filter(Boolean).join(' ') || chatId;
+    await deleteAccount(env, chatId, who);
+    return send(env, chatId, 'تم حذف حسابك وبياناتك ✅ لو حبيت ترجع، أرسل أي رسالة أو /shop للمحلات.', removeKb);
+  }
 
   if (action === 'y' || action === 'n') {
     const req = await getRequest(env, id);
@@ -801,7 +893,7 @@ async function handleAdminCommand(env, chatId, text) {
     const rows = (await db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM offers o WHERE o.shop_id = s.chat_id) AS replies
       FROM shops s ORDER BY status, created_at`).all()).results;
     if (!rows.length) { await send(env, chatId, 'ما فيه محلات مسجّلة للحين. أرسل للمحلات رابط البوت مع /shop'); return true; }
-    const icon = (s) => s.status !== 'active' ? (s.status === 'pending' ? '🟡' : '🔴') : s.asleep ? '💤' : s.paused_until > now() ? '⏸' : '🟢';
+    const icon = (s) => s.status !== 'active' ? (s.status === 'pending' ? '🟡' : '🔴') : !s.phone ? '⚠️' : s.asleep ? '💤' : s.paused_until > now() ? '⏸' : '🟢';
     const lines = rows.map((s) => `${icon(s)} ${s.name} — ${s.replies} رد${s.misses ? ` (${s.misses} ما صدقت)` : ''} — ${s.chat_id}${s.phone ? ' — +' + s.phone : ''}`);
     await send(env, chatId, lines.join('\n').slice(0, 4000));
     return true;
@@ -852,10 +944,15 @@ async function handleAdminCommand(env, chatId, text) {
     return true;
   }
   if (text.startsWith('/reply')) {
-    const m = text.match(/^\/reply\s+(\d+)\s+([\s\S]+)/);
-    if (!m) { await send(env, chatId, 'الصيغة: /reply رقم_الحساب نص الرد'); return true; }
-    const r = await send(env, Number(m[1]), `📩 رد من الإدارة:\n${m[2].trim()}`);
-    await send(env, chatId, r && r.ok ? 'وصل الرد ✅' : 'ما وصل الرد (يمكن الحساب قافل البوت).');
+    // /reply 123 نص  |  /reply 123  |  /reply نص (آخر رسالة دعم)  |  /reply
+    const m = text.match(/^\/reply(?:\s+(\d{5,}))?(?:\s+([\s\S]+))?$/);
+    const last = await env.DB.prepare("SELECT value FROM meta WHERE key = 'last_support_from'").first();
+    const to = m && m[1] ? Number(m[1]) : last ? Number(last.value) : null;
+    if (!to) { await send(env, chatId, 'ما وصلتك رسائل دعم للحين.'); return true; }
+    if (m && m[2]) { await adminReply(env, chatId, to, m[2]); return true; }
+    await setState(env, chatId, 'admin_reply', { to });
+    const who = await getShop(env, to);
+    await send(env, chatId, `اكتب ردك على ${who ? who.name + ' — ' : ''}${to}:\n(أو اضغط «رد» على رسالة الدعم نفسها)`);
     return true;
   }
   if (text.startsWith('/zone')) {
@@ -902,7 +999,17 @@ async function runScheduled(env) {
   }
   await env.DB.prepare('DELETE FROM state WHERE updated_at < ?').bind(now() - STATE_TTL_SEC).run();
   await ensureWebhook(env);
+  await legacyNotice(env);
   await dailyJobs(env);
+}
+
+// Shops registered before verification existed: tell them once to verify (they stop receiving until then).
+async function legacyNotice(env) {
+  if (await env.DB.prepare("SELECT 1 FROM meta WHERE key = 'legacy_notice_v1'").first()) return;
+  await setMeta(env, 'legacy_notice_v1', '1');
+  const rows = (await env.DB.prepare("SELECT chat_id FROM shops WHERE status = 'active' AND phone IS NULL").all()).results;
+  for (const r of rows) await send(env, r.chat_id, LEGACY_NOTICE);
+  if (rows.length) await send(env, env.ADMIN_ID, `⚠️ ${rows.length} محل مسجّل قبل نظام التأكيد. وقفت عنهم الطلبات لين يأكدون بـ /shop (وصلتهم رسالة).`);
 }
 
 const riyadh = (t = now()) => new Date((t + 3 * 3600) * 1000);
@@ -965,6 +1072,7 @@ const BOT_COMMANDS = [
       { command: 'claim', description: 'محلي مسجّل باسم غيري' },
       { command: 'close', description: 'للمحل: وقف الطلبات مؤقتًا' },
       { command: 'open', description: 'للمحل: رجّع الطلبات' },
+      { command: 'delete', description: 'حذف حسابي وبياناتي' },
       { command: 'cancel', description: 'إلغاء' },
 ];
 
@@ -986,9 +1094,9 @@ async function ensureWebhook(env) {
     await alertAdmin(env, 'webhook', `تيليجرام ما قدر يوصل للبوت: ${info.result.last_error_message || ''}`);
   }
   if (info && info.ok && info.result.url === want) {
-    if (!(await env.DB.prepare("SELECT 1 FROM meta WHERE key = 'commands_v2'").first())) {
+    if (!(await env.DB.prepare("SELECT 1 FROM meta WHERE key = 'commands_v3'").first())) {
       await tg(env, 'setMyCommands', { commands: BOT_COMMANDS });
-      await env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('commands_v2', '1')").run();
+      await env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('commands_v3', '1')").run();
     }
     await ensureBotName(env);
     return { ok: true, already: true };

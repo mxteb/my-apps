@@ -36,7 +36,7 @@ const AI = { async run(model, input) {
   const c = input.messages[0].content;
   if (typeof c === 'string') { // text moderation
     if (c.includes('AIDOWN')) throw new Error('AI down');
-    return { response: JSON.stringify({ inappropriate: /شتيمة/.test(c) }) };
+    return { response: JSON.stringify({ inappropriate: /شتيمة/.test(c), is_item_request: !/مين الادارة|كيف حالك/.test(c) }) };
   }
   const url = input.messages[0].content[1].image_url.url;
   const id = Buffer.from(url.split(',')[1], 'base64').toString();
@@ -164,14 +164,32 @@ await msg(1, { text: '/unblock 102' });
 assert.equal(status(102), 'active');
 await msg(1, { text: '/block 306' }); // keep the rest of the scenario at 2 shops
 
-// support + reply
+// support: stays open, admin answers by replying to the message
+const reqCount = () => sqlite.prepare('SELECT COUNT(*) c FROM requests').get().c;
+const rc0 = reqCount();
 await msg(400, { text: '/support' });
 await msg(400, { text: 'محلي انسرق اسمه' });
-assert.match(last(1).text, /رسالة دعم/); assert.match(last(1).text, /\/reply 400/);
-await msg(1, { text: '/reply 400 بنشوفها' });
-assert.match(last(400).text, /رد من الإدارة/);
-for (let i = 0; i < 3; i++) await msg(400, { text: '/support مرة ' + i });
+assert.match(last(1).text, /رسالة دعم/); assert.match(last(1).text, /اضغط «رد»/);
+assert.match(last(400).text, /\/cancel/);
+await msg(400, { text: 'مين الادارة' }); // follow-up is still support, not a request
+assert.match(last(1).text, /مين الادارة/); assert.equal(last(400).text, 'وصلت ✅'); assert.equal(reqCount(), rc0);
+const supId = calls.findLastIndex((c) => String(c.chat_id) === '1' && /^📨/.test(c.text || '')) + 1;
+await msg(1, { text: 'بنشوفها', reply_to_message: { message_id: supId, text: 'x' } });
+assert.match(last(400).text, /رد من الإدارة:\nبنشوفها/); assert.match(last(1).text, /وصل الرد/);
+await msg(1, { text: '/reply' }); assert.match(last(1).text, /اكتب ردك على .*400/);
+await msg(1, { text: 'تم الحل' }); assert.match(last(400).text, /تم الحل/);
+await msg(1, { text: '/reply خلاص' }); assert.match(last(400).text, /خلاص/);
+await msg(1, { text: '/reply 400 بنشوفها' }); assert.match(last(400).text, /بنشوفها/);
+await msg(400, { text: '/cancel' });
+await msg(400, { text: 'شكرا', reply_to_message: { message_id: 9, text: '📩 رد من الإدارة:\nتم الحل' } }); // replying to admin reopens support
+assert.match(last(1).text, /رسالة دعم[\s\S]*شكرا/); assert.equal(reqCount(), rc0);
+await msg(400, { text: '/cancel' });
+for (let i = 0; i < 8; i++) await msg(400, { text: '/support مرة ' + i });
 assert.match(last(400).text, /رسائل كثيرة/);
+// greetings and non-item text don't reach the shops
+await msg(401, { text: 'هاي' }); assert.match(last(401).text, /اكتب اسمها/);
+await msg(401, { text: 'مين الادارة؟' }); assert.match(last(401).text, /\/support/);
+assert.equal(reqCount(), rc0);
 await msg(1, { text: '/log' });
 assert.match(last(1).text, /dispute_transfer/);
 
@@ -342,6 +360,23 @@ await msg(500, { text: '/rename' });
 assert.match(last(500).text, /للمحلات المسجّلة/);
 await msg(1, { text: '/support' });
 assert.match(last(1).text, /أنت المدير/);
+// delete my account
+await msg(902, { text: 'شاحن سامسونج' });
+assert.ok(sqlite.prepare('SELECT COUNT(*) c FROM requests WHERE customer_id=902').get().c > 0);
+await msg(902, { text: '/delete' }); assert.match(last(902).text, /متأكد/);
+await cb(902, 'del:1');
+assert.equal(sqlite.prepare('SELECT COUNT(*) c FROM requests WHERE customer_id=902').get().c, 0);
+assert.match(last(1).text, /حذف حسابه/);
+await msg(102, { text: '/delete' }); await cb(102, 'del:0'); assert.ok(sh(102));
+const blockedId = 306; await cb(blockedId, 'del:1'); assert.equal(status(blockedId), 'blocked'); assert.equal(sh(blockedId).phone, null);
+await cb(101, 'del:1'); assert.equal(sh(101), undefined);
+// shops from before verification: stop receiving and get told once
+sqlite.prepare("INSERT INTO shops (chat_id, name, status, created_at) VALUES (950, 'قديم', 'active', 1)").run();
+sqlite.exec("DELETE FROM meta WHERE key='legacy_notice_v1'"); await runScheduled(env); await runScheduled(env);
+assert.equal(to(950).filter((c) => /تحديث مهم/.test(c.text || '')).length, 1);
+await msg(903, { text: 'كفر ايفون 15' });
+assert.equal(to(950).filter((c) => /طلب #/.test(c.text || c.caption || '')).length, 0);
+await msg(950, { text: '/shop' }); assert.match(last(950).text, /وش اسم المحل/);
 console.log('OPS TESTS PASSED');
 
 console.log('ALL TESTS PASSED,', calls.length, 'telegram calls');
