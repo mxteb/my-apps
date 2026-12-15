@@ -11,7 +11,11 @@ CREATE TABLE IF NOT EXISTS shops (
   verified_at INTEGER, -- when the phone + sign photo + live location checks passed
   sign_text TEXT,      -- shop name read from the storefront sign photo
   sign_file_id TEXT,
-  sign_unique_id TEXT
+  sign_unique_id TEXT,
+  paused_until INTEGER,      -- /close: no requests until this time
+  asleep INTEGER DEFAULT 0,  -- 1 = paused for not answering, 2 = paused until location re-verified
+  reverify_due INTEGER,      -- deadline for the 90-day live-location re-check
+  misses INTEGER DEFAULT 0   -- said «عندي» but the customer didn't find it (admin-only stat)
 );
 -- One shop per phone number.
 CREATE UNIQUE INDEX IF NOT EXISTS shops_phone ON shops(phone) WHERE phone IS NOT NULL;

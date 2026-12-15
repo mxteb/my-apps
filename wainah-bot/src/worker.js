@@ -7,6 +7,12 @@ const MAX_OFFERS_TO_CUSTOMER = 5;
 const REQUEST_COOLDOWN_SEC = 30;
 const MAX_REQUESTS_PER_DAY = 10;
 const MAX_PRICE_SAR = 20000;
+const INACTIVE_AFTER_DAYS = 14;
+const REVERIFY_EVERY_DAYS = 90;
+const REVERIFY_GRACE_DAYS = 7;
+const REVERIFY_MAX_MOVE_M = 150;
+// asleep: 0 = normal, 1 = paused for not answering, 2 = paused until location re-verified
+const RECEIVING = "status = 'active' AND COALESCE(asleep, 0) = 0 AND (paused_until IS NULL OR paused_until < ?)";
 const STATE_TTL_SEC = 60 * 60;
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -63,7 +69,9 @@ const WELCOME =
 const SHOP_HELP =
   'أنت مسجّل كمحل ✅\n' +
   '• لما يوصلك طلب، اضغط «✅ عندي» واكتب السعر، أو «❌ ما عندي».\n' +
-  '• وإذا جاك زبون يدوّر شي ما عندك: أرسل صورته أو اسمه هنا، ونسأل باقي المحلات عنك.';
+  '• وإذا جاك زبون يدوّر شي ما عندك: أرسل صورته أو اسمه هنا، ونسأل باقي المحلات عنك.\n' +
+  '• مسكّر؟ /close يوقف الطلبات، و/open يرجّعها.\n' +
+  '• تغيير اسم المحل: /rename (مع صورة اللوحة الجديدة).';
 
 const ADMIN_HELP =
   'أوامر المدير:\n' +
@@ -98,6 +106,17 @@ async function handleUpdate(env, update) {
     return send(env, chatId, WELCOME);
   }
   if (text === '/shop') { await clearState(env, chatId); return startShopSignup(env, msg); }
+  if (text === '/close' || text === '/open' || text === '/rename') {
+    const me = await getShop(env, chatId);
+    if (!me || me.status !== 'active') return send(env, chatId, 'هذا الأمر للمحلات المسجّلة. للتسجيل: /shop');
+    await clearState(env, chatId);
+    if (text === '/close') {
+      return send(env, chatId, 'توقف استقبال الطلبات لين متى؟', kb([[{ text: 'ساعة', callback_data: 'cl:60' }, { text: '3 ساعات', callback_data: 'cl:180' }], [{ text: 'لين أفتح بنفسي', callback_data: 'cl:0' }]]));
+    }
+    if (text === '/open') return reopenShop(env, chatId, me);
+    await setState(env, chatId, 'rename_name');
+    return send(env, chatId, 'وش الاسم الجديد للمحل؟ (بعدها بنطلب صورة اللوحة الجديدة)');
+  }
   if (text === '/claim') { await clearState(env, chatId); return startShopSignup(env, msg, true); }
   if (text.startsWith('/support') && !isAdmin(env, chatId)) {
     await clearState(env, chatId);
@@ -124,10 +143,17 @@ async function handleUpdate(env, update) {
     if (state.kind === 'shop_name') return shopNameStep(env, msg, state.data);
     if (state.kind === 'shop_sign') return shopSignStep(env, msg, state.data);
     if (state.kind === 'support') return supportStep(env, msg);
+    if (state.kind === 'rename_name') return renameNameStep(env, msg);
+    if (state.kind === 'rename_sign') return renameSignStep(env, msg, state.data);
     if (state.kind === 'shop_phone') return shopPhoneStep(env, msg, state.data);
     if (state.kind === 'shop_loc') return shopLocStep(env, msg, state.data);
     if (state.kind === 'zone') return zoneStep(env, msg);
     if (state.kind === 'price') return priceStep(env, msg, state.data);
+  }
+
+  if (msg.location) {
+    const me = await getShop(env, chatId);
+    if (me && me.status === 'active' && me.reverify_due) return reverifyStep(env, msg, me);
   }
 
   if (msg.photo || text) {
@@ -191,6 +217,7 @@ async function visionCheck(env, fileId, prompt, model = VISION_MODEL) {
     return m ? JSON.parse(m[0]) : null;
   } catch (e) {
     console.log('vision error', e && e.stack);
+    await alertAdmin(env, 'ai_vision', 'فحص الصور بالذكاء الاصطناعي ما يشتغل الحين. الصور ما تنرسل للمحلات لين يرجع، والعملاء ينطلب منهم يكتبون اسم القطعة.');
     return null;
   }
 }
@@ -210,6 +237,54 @@ const audit = (env, actor, action, target, detail = '') =>
   env.DB.prepare('INSERT INTO audit (at, actor, action, target, detail) VALUES (?, ?, ?, ?, ?)')
     .bind(now(), String(actor ?? ''), action, String(target ?? ''), String(detail).slice(0, 300)).run()
     .catch((e) => console.log('audit error', e && e.message));
+
+// Phone numbers, links and @handles are not allowed in requests (no spam/ads through the network).
+function hasContactOrLink(t) {
+  const d = t.replace(/[٠-٩]/g, (x) => '٠١٢٣٤٥٦٧٨٩'.indexOf(x));
+  return /(https?:\/\/|www\.|t\.me\/|wa\.me\/|\.com\b|\.sa\b)/i.test(d) || /(^|\s)@\w{4,}/.test(d) || /(?:\d[\s-]?){9,}/.test(d);
+}
+
+const TEXT_PROMPT =
+  'Classify this short message sent to a phone-accessories marketplace bot (Arabic, Saudi dialect, or English). ' +
+  'Reply ONLY with JSON: {"inappropriate":bool}. inappropriate=true for profanity, insults, sexual content, threats, hate, or harassment. ' +
+  'Normal product names, prices, brands, and slang that is not offensive are fine.\nMessage: ';
+
+async function textCheck(env, text) {
+  if (!env.AI) return null;
+  try {
+    const out = await env.AI.run(VISION_MODEL, { messages: [{ role: 'user', content: TEXT_PROMPT + JSON.stringify(text) }], max_tokens: 30, temperature: 0 });
+    const m = String(out?.response ?? out?.choices?.[0]?.message?.content ?? '').match(/\{[\s\S]*\}/);
+    return m ? JSON.parse(m[0]) : null;
+  } catch (e) {
+    await alertAdmin(env, 'ai_text', 'فحص النصوص بالذكاء الاصطناعي ما يشتغل الحين (النصوص تمشي بدون فحص لين يرجع).');
+    return null;
+  }
+}
+
+// AI-detected offensive photo/text: warning, and after MAX_IMAGE_STRIKES the account is blocked.
+async function giveStrike(env, msg, kind) {
+  const chatId = msg.chat.id;
+  const n = await bump(env, `strike:${chatId}`);
+  await audit(env, 'ai', 'strike', chatId, `${kind} ${n}/${MAX_IMAGE_STRIKES}`);
+  const who = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || chatId;
+  if (n >= MAX_IMAGE_STRIKES && !isAdmin(env, chatId)) {
+    await blockAccount(env, chatId);
+    await send(env, env.ADMIN_ID, `⛔ حظر تلقائي: ${who} — ${chatId} أرسل محتوى غير لائق ${n} مرات (آخرها ${kind}). ما وصل لأي أحد.\nلفك الحظر: /unblock ${chatId}`);
+    return send(env, chatId, '⛔ تم إيقاف حسابك بسبب تكرار إرسال محتوى غير لائق. لو تشوفه خطأ: /support', removeKb);
+  }
+  await send(env, env.ADMIN_ID, `🚫 محتوى غير لائق (${kind}) من ${who} — ${chatId} (إنذار ${n}/${MAX_IMAGE_STRIKES}). ما وصل لأي أحد.`);
+  return send(env, chatId, `⚠️ ${kind === 'صورة' ? 'الصورة غير لائقة' : 'الكلام غير لائق'} وما أرسلناه لأحد. هذا إنذار ${n} من ${MAX_IMAGE_STRIKES}، وبعدها يتوقف الحساب.`);
+}
+
+// ---------- 2. alerts to the admin (throttled so one problem = one message per 30 min)
+async function alertAdmin(env, key, text) {
+  try {
+    const k = `alert:${key}`;
+    if (now() - (await counter(env, k)) < 1800) return;
+    await env.DB.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').bind(k, String(now())).run();
+    await send(env, env.ADMIN_ID, `🚨 تنبيه: ${text}`);
+  } catch (e) { console.log('alert error', e && e.message); }
+}
 
 async function blockAccount(env, id) {
   const shop = await getShop(env, id);
@@ -404,6 +479,66 @@ async function rejectSignup(env, msg, data, userText, reason) {
     `🚫 رفض تلقائي لتسجيل محل: ${reason}\n${data.name || ''}${username ? ' (@' + username + ')' : ''} — ${chatId}${data.phone ? '\n📱 +' + data.phone : ''}${loc}`);
 }
 
+// ---------------------------------------------------------------- shop self-service
+async function reopenShop(env, chatId, me) {
+  if (me.asleep === 2) return send(env, chatId, 'محلك موقوف لين تجدد التحقق. ' + REVERIFY_HOWTO);
+  await env.DB.prepare('UPDATE shops SET paused_until = NULL, asleep = 0 WHERE chat_id = ?').bind(chatId).run();
+  await audit(env, chatId, 'shop_open', chatId);
+  return send(env, chatId, '✅ رجعت تستقبل الطلبات.');
+}
+
+const REVERIFY_HOWTO = 'شارك «الموقع المباشر» وأنت داخل المحل: 📎 ← الموقع ← «مشاركة الموقع المباشر».';
+
+async function reverifyStep(env, msg, me) {
+  const chatId = msg.chat.id;
+  if (msg.forward_origin || msg.forward_date || msg.forward_from || !msg.location.live_period) {
+    return send(env, chatId, 'لازم «الموقع المباشر» من جوالك، مو موقع ثابت أو محوّل. ' + REVERIFY_HOWTO);
+  }
+  const { latitude: lat, longitude: lon } = msg.location;
+  const zone = await getZone(env);
+  const moved = me.lat != null ? distanceM(lat, lon, me.lat, me.lon) : 0;
+  if (distanceM(lat, lon, zone.lat, zone.lon) > zone.radius || moved > REVERIFY_MAX_MOVE_M) {
+    await audit(env, chatId, 'reverify_failed', chatId, `moved ${moved} m`);
+    return send(env, chatId, `ما تطابق الموقع مع موقع محلك المسجّل (الفرق ${moved} م). أرسله وأنت داخل المحل. لو انتقل المحل لمكان ثاني: /support`);
+  }
+  await env.DB.prepare('UPDATE shops SET verified_at = ?, reverify_due = NULL, asleep = CASE WHEN asleep = 2 THEN 0 ELSE asleep END WHERE chat_id = ?').bind(now(), chatId).run();
+  await audit(env, chatId, 'reverified', chatId);
+  return send(env, chatId, '✅ تم تجديد التحقق، شكرًا! (تقدر توقف مشاركة الموقع الحين)');
+}
+
+async function renameNameStep(env, msg) {
+  const chatId = msg.chat.id;
+  const name = (msg.text || '').trim();
+  if (!name || name.length > 80 || name.startsWith('/')) return send(env, chatId, 'اكتب الاسم الجديد نص قصير لو سمحت.');
+  await setState(env, chatId, 'rename_sign', { name });
+  return send(env, chatId, '📸 صوّر لوحة المحل اللي عليها الاسم الجديد وأرسلها هنا.');
+}
+
+async function renameSignStep(env, msg, data) {
+  const chatId = msg.chat.id;
+  if (!msg.photo) return send(env, chatId, 'أرسل صورة اللوحة (كصورة، مو ملف).');
+  if (msg.forward_origin || msg.forward_date || msg.forward_from) return send(env, chatId, 'لا تحوّل صورة. صوّر اللوحة بنفسك.');
+  const big = msg.photo[msg.photo.length - 1];
+  const v = await visionCheck(env, pickPhoto(msg.photo), signPrompt(data.name), SIGN_MODEL);
+  if (!v) return send(env, chatId, 'ما قدرنا نفحص الصورة الحين. أرسلها مرة ثانية بعد شوي.');
+  const signText = String(v.sign_text || '').slice(0, 120);
+  const fail = async (why) => { await clearState(env, chatId); await audit(env, chatId, 'rename_rejected', chatId, `${data.name} | ${why}`); return send(env, chatId, `⛔ ${why} ما تغيّر الاسم.`); };
+  if (v.inappropriate || !v.is_shop_sign || !v.phone_or_electronics_shop) return fail('الصورة ما تبين لوحة محل جوالات.');
+  if (!v.name_matches) return fail(`الاسم الجديد ما يطابق اللوحة («${signText}»).`);
+  const others = (await env.DB.prepare("SELECT name, sign_text, sign_unique_id FROM shops WHERE status = 'active' AND chat_id != ?").bind(chatId).all()).results;
+  const keys = [normName(data.name), normName(signText)].filter(Boolean);
+  if (others.some((s) => (big.file_unique_id && s.sign_unique_id === big.file_unique_id) || [normName(s.name), normName(s.sign_text)].some((k) => k && keys.includes(k)))) {
+    return fail('هالاسم مسجّل لمحل ثاني.');
+  }
+  const old = await getShop(env, chatId);
+  await env.DB.prepare('UPDATE shops SET name = ?, sign_text = ?, sign_file_id = ?, sign_unique_id = ? WHERE chat_id = ?')
+    .bind(data.name, signText, big.file_id, big.file_unique_id || null, chatId).run();
+  await clearState(env, chatId);
+  await audit(env, chatId, 'renamed', chatId, `${old.name} -> ${data.name}`);
+  await send(env, env.ADMIN_ID, `✏️ محل غيّر اسمه (بعد فحص اللوحة): «${old.name}» ← «${data.name}» — ${chatId}`);
+  return send(env, chatId, `✅ صار اسم محلك «${data.name}».`);
+}
+
 // ---------------------------------------------------------------- support (user -> admin)
 const MAX_SUPPORT_PER_DAY = 3;
 async function supportStep(env, msg) {
@@ -436,22 +571,18 @@ async function createRequest(env, msg) {
     if (today >= MAX_REQUESTS_PER_DAY) return send(env, chatId, `وصلت الحد اليومي (${MAX_REQUESTS_PER_DAY} طلبات). جرّب بكرة إن شاء الله.`);
   }
 
+  // Text: no phone numbers/links/handles; AI checks for offensive content.
+  if (text) {
+    if (hasContactOrLink(text)) return send(env, chatId, 'اكتب اسم القطعة بس، بدون أرقام جوال أو روابط أو معرّفات 🙏');
+    const t = await textCheck(env, text);
+    if (t && t.inappropriate) return giveStrike(env, msg, 'نص');
+  }
+
   // Every photo is checked by AI before it reaches any shop.
   if (photo) {
     const v = await visionCheck(env, pickPhoto(msg.photo), REQUEST_PHOTO_PROMPT);
     if (!v) return send(env, chatId, 'ما قدرنا نفحص الصورة الحين 🙏 اكتب اسم القطعة بدالها، أو أرسل الصورة بعد شوي.');
-    if (v.inappropriate) {
-      const n = await bump(env, `strike:${chatId}`);
-      await audit(env, 'ai', 'image_strike', chatId, `${n}/${MAX_IMAGE_STRIKES}`);
-      const who = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || chatId;
-      if (n >= MAX_IMAGE_STRIKES && !isAdmin(env, chatId)) {
-        await blockAccount(env, chatId);
-        await send(env, env.ADMIN_ID, `⛔ حظر تلقائي: ${who} — ${chatId} أرسل صور غير لائقة ${n} مرات. ما وصلت لأي محل.\nلفك الحظر: /unblock ${chatId}`);
-        return send(env, chatId, '⛔ تم إيقاف حسابك بسبب تكرار إرسال صور غير لائقة. لو تشوفه خطأ: /support');
-      }
-      await send(env, env.ADMIN_ID, `🚫 صورة غير لائقة من ${who} — ${chatId} (إنذار ${n}/${MAX_IMAGE_STRIKES}). ما وصلت لأي محل.`);
-      return send(env, chatId, `⚠️ الصورة غير لائقة وما أرسلناها لأي محل. هذا إنذار ${n} من ${MAX_IMAGE_STRIKES}، وبعدها يتوقف الحساب.`);
-    }
+    if (v.inappropriate) return giveStrike(env, msg, 'صورة');
     if (!v.phone_related) return send(env, chatId, 'الصورة ما يبان فيها قطعة جوال أو إكسسوار 🤔 أرسل صورة القطعة نفسها، أو اكتب اسمها.');
   }
 
@@ -464,7 +595,7 @@ async function createRequest(env, msg) {
     .bind(chatId, name, fromShop, text || null, photo, now()).run();
   const reqId = res.meta.last_row_id;
 
-  const shops = (await env.DB.prepare("SELECT chat_id FROM shops WHERE status = 'active' AND chat_id != ?").bind(chatId).all()).results;
+  const shops = (await env.DB.prepare(`SELECT chat_id FROM shops WHERE ${RECEIVING} AND chat_id != ?`).bind(now(), chatId).all()).results;
   const caption = `🔎 طلب #${reqId}${fromShop ? ' (من محل زميل)' : ''}\n${text || '(القطعة في الصورة)'}\n\nعندك؟`;
   const rows = [[{ text: '✅ عندي', callback_data: `y:${reqId}` }, { text: '❌ ما عندي', callback_data: `n:${reqId}` }]];
   if (photo) rows.push([{ text: '🚩 إخفاء الصورة', callback_data: `h:${reqId}` }]);
@@ -492,6 +623,9 @@ async function priceStep(env, msg, data) {
   if (!price) return send(env, chatId, 'اكتب السعر (مثل: 35 ريال).');
   const num = Number((price.replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).match(/\d+(\.\d+)?/) || [])[0]);
   if (!num || num > MAX_PRICE_SAR) return send(env, chatId, 'اكتب السعر برقم واضح بالريال (مثل: 35 ريال).', { reply_markup: { force_reply: true } });
+  if (hasContactOrLink(price)) return send(env, chatId, 'اكتب السعر وملاحظة قصيرة بس، بدون أرقام جوال أو روابط.', { reply_markup: { force_reply: true } });
+  const t = await textCheck(env, price);
+  if (t && t.inappropriate) { await clearState(env, chatId); return giveStrike(env, msg, 'نص'); }
   await clearState(env, chatId);
   return recordOffer(env, chatId, data.reqId, 1, price);
 }
@@ -545,6 +679,24 @@ async function handleCallback(env, cq) {
     return send(env, chatId, `كم سعرها عندك؟ (طلب #${id})\nاكتب السعر وأي ملاحظة، مثل: 35 ريال - أصلي`, { reply_markup: { force_reply: true } });
   }
 
+  if (action === 'cl') {
+    const me = await getShop(env, chatId);
+    if (!me || me.status !== 'active') { await answer(''); return; }
+    const until = id > 0 ? now() + id * 60 : 9999999999;
+    await env.DB.prepare('UPDATE shops SET paused_until = ? WHERE chat_id = ?').bind(until, chatId).run();
+    await audit(env, chatId, 'shop_close', chatId, id ? `${id} min` : 'until open');
+    await clearButtons();
+    await answer('تم');
+    return send(env, chatId, id > 0 ? `⏸ وقفنا الطلبات ${id >= 60 ? id / 60 + ' ساعة' : id + ' دقيقة'}، وبعدها ترجع تلقائي. /open يرجّعها قبل.` : '⏸ وقفنا الطلبات لين ترسل /open');
+  }
+  if (action === 'wk') {
+    const me = await getShop(env, chatId);
+    await clearButtons();
+    await answer('');
+    if (me && me.status === 'active') return reopenShop(env, chatId, me);
+    return;
+  }
+
   if (action === 'h') {
     // Hides the photo for this shop only. Nobody gets blocked by shop flags.
     await audit(env, chatId, 'hide_photo', id);
@@ -576,9 +728,13 @@ async function handleCallback(env, cq) {
 
   if (action === 'f1' || action === 'f0') {
     const req = await getRequest(env, id);
-    if (!req || req.customer_id !== chatId) { await answer(''); return; }
+    if (!req || req.customer_id !== chatId || req.outcome) { await answer(''); await clearButtons(); return; }
     await env.DB.prepare("UPDATE requests SET outcome = ?, status = 'closed' WHERE id = ?")
       .bind(action === 'f1' ? 'bought' : 'not_found', id).run();
+    // Shops that said «عندي» but the customer didn't find it: a point shown to the admin only. Never blocks.
+    if (action === 'f0') {
+      await env.DB.prepare('UPDATE shops SET misses = COALESCE(misses, 0) + 1 WHERE chat_id IN (SELECT shop_id FROM offers WHERE request_id = ? AND available = 1)').bind(id).run();
+    }
     await clearButtons();
     await answer('شكرًا');
     return send(env, chatId, action === 'f1' ? 'الله يهنيك فيها 🎉 شكرًا لاستخدامك «وينه؟»' : 'نعتذر 🙏 بنحاول نكبّر الشبكة عشان نلقاها لك المرة الجاية.');
@@ -598,6 +754,13 @@ async function handleCallback(env, cq) {
 }
 
 // ---------------------------------------------------------------- admin
+async function missesReport(db) {
+  const rows = (await db.prepare(`SELECT s.name, s.misses, (SELECT COUNT(*) FROM offers o WHERE o.shop_id = s.chat_id AND o.available = 1) AS yes
+    FROM shops s WHERE COALESCE(s.misses, 0) > 0 ORDER BY s.misses DESC LIMIT 5`).all()).results;
+  if (!rows.length) return '';
+  return '\n\n⚠️ قالوا «عندي» والعميل ما لقاها (لك بس):\n' + rows.map((r) => `• ${r.name}: ${r.misses} من ${r.yes}`).join('\n');
+}
+
 async function zoneStep(env, msg) {
   const chatId = msg.chat.id;
   if (!isAdmin(env, chatId) || !msg.location) { await clearState(env, chatId); return send(env, chatId, 'ما تغيّرت المنطقة.'); }
@@ -617,7 +780,7 @@ async function handleAdminCommand(env, chatId, text) {
         SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS last7
       FROM requests`).bind(now() - 7 * 86400).first();
     const found = (await db.prepare('SELECT COUNT(DISTINCT request_id) AS c FROM offers WHERE available = 1').first()).c;
-    const shops = (await db.prepare("SELECT SUM(status='active') AS a, SUM(status='pending') AS p FROM shops").first());
+    const shops = (await db.prepare(`SELECT SUM(${RECEIVING}) AS a, SUM(status='pending') AS p FROM shops`).bind(now()).first());
     const avg = (await db.prepare(`SELECT AVG(first - r.created_at) AS s FROM requests r
         JOIN (SELECT request_id, MIN(created_at) AS first FROM offers WHERE available = 1 GROUP BY request_id) f ON f.request_id = r.id`).first()).s;
     const responsive = (await db.prepare('SELECT COUNT(DISTINCT shop_id) AS c FROM offers WHERE created_at > ?').bind(now() - 7 * 86400).first()).c;
@@ -627,15 +790,16 @@ async function handleAdminCommand(env, chatId, text) {
       `لقيناها: ${found} (${total ? Math.round(100 * found / total) : 0}%)\n` +
       `العميل أكّد إنه اشترى: ${r.bought || 0}\n` +
       `متوسط وقت أول رد: ${avg ? Math.round(avg / 60) + ' دقيقة' : '—'}\n` +
-      `المحلات: ${shops.a || 0} نشط، ${shops.p || 0} ينتظر التفعيل\n` +
-      `محلات ردّت آخر 7 أيام: ${responsive}`);
+      `المحلات: ${shops.a || 0} تستقبل الحين، ${shops.p || 0} ينتظر التفعيل\n` +
+      `محلات ردّت آخر 7 أيام: ${responsive}` + (await missesReport(db)));
     return true;
   }
   if (text === '/shops') {
     const rows = (await db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM offers o WHERE o.shop_id = s.chat_id) AS replies
       FROM shops s ORDER BY status, created_at`).all()).results;
     if (!rows.length) { await send(env, chatId, 'ما فيه محلات مسجّلة للحين. أرسل للمحلات رابط البوت مع /shop'); return true; }
-    const lines = rows.map((s) => `${s.status === 'active' ? '🟢' : s.status === 'pending' ? '🟡' : '🔴'} ${s.name} — ${s.replies} رد — ${s.chat_id}${s.phone ? ' — +' + s.phone : ''}`);
+    const icon = (s) => s.status !== 'active' ? (s.status === 'pending' ? '🟡' : '🔴') : s.asleep ? '💤' : s.paused_until > now() ? '⏸' : '🟢';
+    const lines = rows.map((s) => `${icon(s)} ${s.name} — ${s.replies} رد${s.misses ? ` (${s.misses} ما صدقت)` : ''} — ${s.chat_id}${s.phone ? ' — +' + s.phone : ''}`);
     await send(env, chatId, lines.join('\n').slice(0, 4000));
     return true;
   }
@@ -735,12 +899,68 @@ async function runScheduled(env) {
   }
   await env.DB.prepare('DELETE FROM state WHERE updated_at < ?').bind(now() - STATE_TTL_SEC).run();
   await ensureWebhook(env);
+  await dailyJobs(env);
+}
+
+const riyadh = (t = now()) => new Date((t + 3 * 3600) * 1000);
+
+// Runs once a day after 8 AM Riyadh time: sleepy shops, re-verification, morning summary.
+async function dailyJobs(env, force = false) {
+  const r = riyadh();
+  const key = `daily:${r.toISOString().slice(0, 10)}`;
+  if (!force && (r.getUTCHours() < 8 || await env.DB.prepare('SELECT 1 FROM meta WHERE key = ?').bind(key).first())) return;
+  await env.DB.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').bind(key, String(now())).run();
+  const db = env.DB, day = 86400;
+
+  // 3. shops that got requests for 14 days but never answered -> stop sending, with a button to come back
+  const since = now() - INACTIVE_AFTER_DAYS * day;
+  const gotRequests = (await db.prepare('SELECT COUNT(*) AS c FROM requests WHERE created_at > ?').bind(since).first()).c;
+  let slept = 0;
+  if (gotRequests > 0) {
+    const idle = (await db.prepare(`SELECT chat_id, name FROM shops WHERE status = 'active' AND COALESCE(asleep, 0) = 0 AND created_at < ?
+      AND NOT EXISTS (SELECT 1 FROM offers o WHERE o.shop_id = shops.chat_id AND o.created_at > ?)`).bind(since, since).all()).results;
+    for (const s of idle) {
+      await db.prepare('UPDATE shops SET asleep = 1 WHERE chat_id = ?').bind(s.chat_id).run();
+      await audit(env, 'system', 'shop_sleep', s.chat_id, s.name);
+      await send(env, s.chat_id, `💤 وقفنا إرسال الطلبات لمحلك لأنك ما رديت على أي طلب من ${INACTIVE_AFTER_DAYS} يوم. تبي ترجع؟`,
+        kb([[{ text: '✅ رجّعني', callback_data: 'wk:0' }]]));
+      slept++;
+    }
+  }
+
+  // 6. re-verify location every 90 days (7 days to do it, then paused until done)
+  const due = (await db.prepare(`SELECT chat_id FROM shops WHERE status = 'active' AND reverify_due IS NULL AND COALESCE(verified_at, created_at) < ?`)
+    .bind(now() - REVERIFY_EVERY_DAYS * day).all()).results;
+  for (const s of due) {
+    await db.prepare('UPDATE shops SET reverify_due = ? WHERE chat_id = ?').bind(now() + REVERIFY_GRACE_DAYS * day, s.chat_id).run();
+    await send(env, s.chat_id, `🔄 تجديد التحقق (كل 3 شهور): ${REVERIFY_HOWTO}\nعندك ${REVERIFY_GRACE_DAYS} أيام، وبعدها تتوقف الطلبات لين تجدده.`);
+  }
+  const late = (await db.prepare("SELECT chat_id, name FROM shops WHERE status = 'active' AND reverify_due < ? AND COALESCE(asleep, 0) != 2").bind(now()).all()).results;
+  for (const s of late) {
+    await db.prepare('UPDATE shops SET asleep = 2 WHERE chat_id = ?').bind(s.chat_id).run();
+    await audit(env, 'system', 'reverify_late', s.chat_id, s.name);
+    await send(env, s.chat_id, `⏸ وقفنا الطلبات لمحلك لين تجدد التحقق. ${REVERIFY_HOWTO}`);
+  }
+
+  // 2. morning summary for the admin (last 24h)
+  const d = now() - day;
+  const n = async (sql, ...a) => (await db.prepare(sql).bind(...a).first()).c || 0;
+  const ev = async (action) => n('SELECT COUNT(*) AS c FROM audit WHERE action = ? AND at > ?', action, d);
+  const reqs = await n('SELECT COUNT(*) AS c FROM requests WHERE created_at > ?', d);
+  const found = await n('SELECT COUNT(DISTINCT o.request_id) AS c FROM offers o JOIN requests r ON r.id = o.request_id WHERE o.available = 1 AND r.created_at > ?', d);
+  await send(env, env.ADMIN_ID,
+    `☀️ ملخص أمس\nطلبات: ${reqs} (لقينا ${found})\nمحلات جديدة: ${await ev('shop_active')}، ورفض تلقائي: ${await ev('signup_rejected')}\n` +
+    `اعتراضات: ${await ev('dispute_opened')}، وإنذارات محتوى: ${await ev('strike')}، وحظر: ${await ev('block')}\n` +
+    `محلات توقفت لعدم الرد: ${slept}، وتأخرت بتجديد التحقق: ${late.length}`);
 }
 
 async function ensureWebhook(env) {
   if (!env.BOT_TOKEN || !env.PUBLIC_URL) return { ok: false, reason: 'BOT_TOKEN or PUBLIC_URL missing' };
   const want = `${env.PUBLIC_URL.replace(/\/$/, '')}/webhook`;
   const info = await tg(env, 'getWebhookInfo', {});
+  if (info && info.ok && info.result.last_error_date && now() - info.result.last_error_date < 3600) {
+    await alertAdmin(env, 'webhook', `تيليجرام ما قدر يوصل للبوت: ${info.result.last_error_message || ''}`);
+  }
   if (info && info.ok && info.result.url === want) return { ok: true, already: true };
   const r = await tg(env, 'setWebhook', {
     url: want, secret_token: env.WEBHOOK_SECRET, allowed_updates: ['message', 'callback_query'], drop_pending_updates: true,
@@ -795,7 +1015,10 @@ export default {
         return new Response('forbidden', { status: 403 });
       }
       const update = await request.json();
-      ctx.waitUntil(handleUpdate(env, update).catch((e) => console.log('handler error', e && e.stack)));
+      ctx.waitUntil(handleUpdate(env, update).catch(async (e) => {
+        console.log('handler error', e && e.stack);
+        await alertAdmin(env, 'handler', `خطأ في البوت: ${String(e && e.message).slice(0, 200)}`);
+      }));
       ctx.waitUntil(maybeRunScheduled(env).catch((e) => console.log('followup error', e && e.stack)));
       return new Response('ok');
     }
@@ -808,8 +1031,11 @@ export default {
   async scheduled(event, rawEnv, ctx) {
     if (!rawEnv.BOT_TOKEN) return;
     const env = await withDefaults(rawEnv, null);
-    ctx.waitUntil(runScheduled(env));
+    ctx.waitUntil(runScheduled(env).catch(async (e) => {
+      console.log('scheduled error', e && e.stack);
+      await alertAdmin(env, 'scheduled', `خطأ في المهام المجدولة: ${String(e && e.message).slice(0, 200)}`);
+    }));
   },
 };
 
-export { handleUpdate, runScheduled, withDefaults, maybeRunScheduled };
+export { handleUpdate, runScheduled, withDefaults, maybeRunScheduled, dailyJobs };

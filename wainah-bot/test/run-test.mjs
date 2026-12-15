@@ -3,7 +3,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { handleUpdate, runScheduled } from '../src/worker.js';
+import { handleUpdate, runScheduled, dailyJobs } from '../src/worker.js';
 
 const sqlite = new DatabaseSync(':memory:');
 sqlite.exec(readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
@@ -33,6 +33,11 @@ globalThis.fetch = async (url, opts = {}) => {
 // Fake Workers AI: verdict per photo id. Unknown ids look like a clean phone part.
 const verdicts = {};
 const AI = { async run(model, input) {
+  const c = input.messages[0].content;
+  if (typeof c === 'string') { // text moderation
+    if (c.includes('AIDOWN')) throw new Error('AI down');
+    return { response: JSON.stringify({ inappropriate: /شتيمة/.test(c) }) };
+  }
   const url = input.messages[0].content[1].image_url.url;
   const id = Buffer.from(url.split(',')[1], 'base64').toString();
   if (verdicts[id] === 'down') throw new Error('AI down');
@@ -212,7 +217,7 @@ assert.match(last(600).text, /ما يبان فيها قطعة/);
 verdicts.bad1 = { inappropriate: true, phone_related: false };
 await msg(600, photo('bad1'));
 assert.match(last(600).text, /إنذار 1/);
-assert.match(last(1).text, /غير لائقة/);
+assert.match(last(1).text, /غير لائق/);
 verdicts.down1 = 'down';
 await msg(600, photo('down1'));
 assert.match(last(600).text, /ما قدرنا نفحص/);
@@ -253,6 +258,88 @@ assert.ok(calls.at(-1).form);
 // request closed -> shop late answer
 await cb(101, 'y:1');
 assert.equal(calls.filter((c) => c.method === 'answerCallbackQuery').at(-1).text, 'الطلب انتهى');
+
+// ---------- text moderation
+const adminAlerts = () => to(1).filter((c) => /تنبيه/.test(c.text || '')).length;
+await msg(800, { text: 'شاحن كلمني 0501234567' });
+assert.match(last(800).text, /بدون أرقام/);
+await msg(800, { text: 'كفر t.me/spam' });
+assert.match(last(800).text, /بدون أرقام/);
+await msg(800, { text: 'شتيمة' });
+assert.match(last(800).text, /إنذار 1/);
+const alertsBefore = adminAlerts();
+await msg(800, { text: 'AIDOWN كفر' });
+assert.match(last(800).text, /استلمنا طلبك/, 'text check down -> request still goes');
+await msg(801, { text: 'AIDOWN شاحن' });
+assert.equal(adminAlerts(), alertsBefore + 1, 'one alert per 30 min, not per message');
+const reqId = sqlite.prepare('SELECT MAX(id) m FROM requests').get().m;
+// price text: no contacts, no offensive words
+await cb(101, `y:${reqId}`);
+await msg(101, { text: '35 كلمني 0501234567' });
+assert.match(last(101).text, /بدون أرقام جوال/);
+await msg(101, { text: '35 ريال - أصلي' });
+assert.match(last(101).text, /وصل ردّك/);
+
+// ---------- /close and /open
+await msg(102, { text: '/close' });
+await cb(102, 'cl:60');
+assert.match(last(102).text, /وقفنا الطلبات/);
+await msg(900, { text: 'سماعة ابل' });
+assert.match(last(900).text, /وصل لـ 1 محل/);
+await msg(102, { text: '/open' });
+await msg(901, { text: 'ساعة هواوي' });
+assert.match(last(901).text, /وصل لـ 2 محل/);
+
+// ---------- «عندي» that wasn't true: admin-only point
+const r901 = sqlite.prepare('SELECT MAX(id) m FROM requests').get().m;
+await cb(101, `y:${r901}`); await msg(101, { text: '20' });
+sqlite.exec(`UPDATE requests SET created_at = created_at - 10000 WHERE id = ${r901}`);
+await runScheduled(env);
+await cb(901, `f0:${r901}`); await cb(901, `f0:${r901}`);
+assert.equal(sqlite.prepare('SELECT misses FROM shops WHERE chat_id=101').get().misses, 1, 'double press counts once');
+assert.equal(status(101), 'active', 'never blocks');
+await msg(1, { text: '/stats' });
+assert.match(last(1).text, /محل أ: 1 من/);
+assert.ok(!to(101).some((c) => /ما صدقت|ما لقاها/.test(c.text || '')), 'shop is not told');
+
+// ---------- daily jobs: sleepy shop, re-verification, morning summary
+sqlite.exec(`UPDATE shops SET created_at = created_at - 30*86400 WHERE chat_id IN (101,102)`);
+sqlite.exec(`UPDATE offers SET created_at = created_at - 20*86400 WHERE shop_id = 102`);
+sqlite.exec(`UPDATE shops SET verified_at = verified_at - 100*86400 WHERE chat_id = 101`);
+await dailyJobs(env, true);
+const sh = (id) => sqlite.prepare('SELECT * FROM shops WHERE chat_id=?').get(id);
+assert.equal(sh(102).asleep, 1);
+assert.equal(sh(101).asleep, 0);
+assert.match(last(102).text, /ما رديت/);
+assert.ok(sh(101).reverify_due > 0);
+assert.match(to(101).filter((c) => c.method === 'sendMessage').at(-1).text, /تجديد التحقق/);
+assert.match(last(1).text, /ملخص أمس/);
+await msg(902, { text: 'قلم ايباد' });
+assert.match(last(902).text, /وصل لـ 1 محل/, 'sleepy shop gets nothing');
+await cb(102, 'wk:0');
+assert.equal(sh(102).asleep, 0);
+sqlite.exec(`UPDATE shops SET reverify_due = 1 WHERE chat_id = 101`);
+await dailyJobs(env, true);
+assert.equal(sh(101).asleep, 2);
+await msg(101, { location: { latitude: 26.43, longitude: 50.1 } });
+assert.match(last(101).text, /موقع ثابت|المباشر/);
+await msg(101, live(26.44, 50.1)); // ~1.1 km away from the shop
+assert.match(last(101).text, /ما تطابق/);
+await msg(101, live(26.4301, 50.1001));
+assert.match(last(101).text, /تم تجديد التحقق/);
+assert.equal(sh(101).asleep, 0); assert.equal(sh(101).reverify_due, null);
+
+// ---------- /rename with a new sign
+await msg(101, { text: '/rename' }); await msg(101, { text: 'محل ب' });
+verdicts.ren1 = goodSign('محل ب'); await msg(101, photo('ren1'));
+assert.match(last(101).text, /مسجّل لمحل ثاني/);
+await msg(101, { text: '/rename' }); await msg(101, { text: 'عالم الجوال' });
+verdicts.ren2 = { ...goodSign('Mobile World') }; await msg(101, photo('ren2'));
+assert.equal(sh(101).name, 'عالم الجوال');
+assert.match(last(1).text, /غيّر اسمه/);
+await msg(500, { text: '/rename' });
+assert.match(last(500).text, /للمحلات المسجّلة/);
+console.log('OPS TESTS PASSED');
 
 console.log('ALL TESTS PASSED,', calls.length, 'telegram calls');
 
