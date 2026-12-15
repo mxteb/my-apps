@@ -377,6 +377,11 @@ assert.equal(to(950).filter((c) => /تحديث مهم/.test(c.text || '')).lengt
 await msg(903, { text: 'كفر ايفون 15' });
 assert.equal(to(950).filter((c) => /طلب #/.test(c.text || c.caption || '')).length, 0);
 await msg(950, { text: '/shop' }); assert.match(last(950).text, /وش اسم المحل/);
+// the admin can test limits without getting strikes
+await msg(1, { text: 'شتيمة' }); await msg(1, { text: 'شتيمة' });
+assert.match(last(1).text, /أنت المدير/);
+assert.equal(sqlite.prepare("SELECT COUNT(*) c FROM meta WHERE key='strike:1'").get().c, 0);
+assert.notEqual(status(1), 'blocked');
 console.log('OPS TESTS PASSED');
 
 console.log('ALL TESTS PASSED,', calls.length, 'telegram calls');

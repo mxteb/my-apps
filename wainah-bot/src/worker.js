@@ -229,9 +229,23 @@ function pickPhoto(photos) {
 }
 
 // Returns the parsed JSON verdict, or null if the check could not run.
-async function visionCheck(env, fileId, prompt, model = VISION_MODEL) {
+// Background work after the webhook reply is cut off after ~30 s, so every AI call has a time limit
+// and the person always gets an answer.
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
+
+async function visionCheck(env, fileId, prompt, model = VISION_MODEL, timeoutMs = 12000) {
   if (!env.AI) return null;
   try {
+    return await withTimeout(visionRun(env, fileId, prompt, model), timeoutMs);
+  } catch (e) {
+    console.log('vision error', e && e.stack);
+    await alertAdmin(env, 'ai_vision', 'فحص الصور بالذكاء الاصطناعي ما يشتغل الحين. الصور ما تنرسل للمحلات لين يرجع، والعملاء ينطلب منهم يكتبون اسم القطعة.');
+    return null;
+  }
+}
+
+async function visionRun(env, fileId, prompt, model) {
+  {
     const f = await tg(env, 'getFile', { file_id: fileId });
     if (!f || !f.ok) return null;
     const res = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${f.result.file_path}`);
@@ -240,15 +254,11 @@ async function visionCheck(env, fileId, prompt, model = VISION_MODEL) {
     const url = `data:${mime};base64,${toBase64(await res.arrayBuffer())}`;
     const out = await env.AI.run(model, {
       messages: [{ role: 'user', content: [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url } }] }],
-      max_tokens: 200, temperature: 0,
+      max_tokens: model === SIGN_MODEL ? 500 : 200, temperature: 0,
     });
     const raw = String(out?.response ?? out?.choices?.[0]?.message?.content ?? '');
     const m = raw.match(/\{[\s\S]*\}/);
     return m ? JSON.parse(m[0]) : null;
-  } catch (e) {
-    console.log('vision error', e && e.stack);
-    await alertAdmin(env, 'ai_vision', 'فحص الصور بالذكاء الاصطناعي ما يشتغل الحين. الصور ما تنرسل للمحلات لين يرجع، والعملاء ينطلب منهم يكتبون اسم القطعة.');
-    return null;
   }
 }
 
@@ -284,7 +294,7 @@ const TEXT_PROMPT =
 async function textCheck(env, text) {
   if (!env.AI) return null;
   try {
-    const out = await env.AI.run(VISION_MODEL, { messages: [{ role: 'user', content: TEXT_PROMPT + JSON.stringify(text) }], max_tokens: 60, temperature: 0 });
+    const out = await withTimeout(env.AI.run(VISION_MODEL, { messages: [{ role: 'user', content: TEXT_PROMPT + JSON.stringify(text) }], max_tokens: 60, temperature: 0 }), 8000);
     const m = String(out?.response ?? out?.choices?.[0]?.message?.content ?? '').match(/\{[\s\S]*\}/);
     return m ? JSON.parse(m[0]) : null;
   } catch (e) {
@@ -296,6 +306,7 @@ async function textCheck(env, text) {
 // AI-detected offensive photo/text: warning, and after MAX_IMAGE_STRIKES the account is blocked.
 async function giveStrike(env, msg, kind) {
   const chatId = msg.chat.id;
+  if (isAdmin(env, chatId)) return send(env, chatId, `🧪 (أنت المدير) ${kind === 'صورة' ? 'الصورة' : 'الكلام'} انمسك كغير لائق وما انرسل لأحد. أي مستخدم ثاني ياخذ عليه إنذار، وبعد ${MAX_IMAGE_STRIKES} يتوقف حسابه.`);
   const n = await bump(env, `strike:${chatId}`);
   await audit(env, 'ai', 'strike', chatId, `${kind} ${n}/${MAX_IMAGE_STRIKES}`);
   const who = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || chatId;
@@ -430,7 +441,7 @@ async function shopSignStep(env, msg, data) {
   if (!msg.photo) return send(env, chatId, 'أرسل صورة لوحة المحل (كصورة، مو ملف).');
   if (msg.forward_origin || msg.forward_date || msg.forward_from) return send(env, chatId, 'لا تحوّل صورة. صوّر اللوحة بنفسك وأرسلها.');
   const big = msg.photo[msg.photo.length - 1];
-  const v = await visionCheck(env, pickPhoto(msg.photo), signPrompt(data.name), SIGN_MODEL);
+  const v = await signCheck(env, msg, data.name);
   if (!v) return send(env, chatId, 'ما قدرنا نفحص الصورة الحين. أرسلها مرة ثانية بعد شوي.');
   const d = { ...data, sign_file_id: big.file_id, sign_unique_id: big.file_unique_id || null, sign_text: String(v.sign_text || '').slice(0, 120) };
   if (v.inappropriate) return rejectSignup(env, msg, d, 'الصورة غير لائقة.', 'صورة لوحة غير لائقة');
@@ -447,6 +458,13 @@ async function shopSignStep(env, msg, data) {
 
   await setState(env, chatId, 'shop_loc', d);
   return send(env, chatId, LIVE_LOC_HOWTO, { reply_markup: { keyboard: [[{ text: 'إلغاء' }]], resize_keyboard: true } });
+}
+
+// Sign photo check: the better Arabic reader first, the fast model if it is slow or down.
+async function signCheck(env, msg, name) {
+  await send(env, msg.chat.id, '⏳ لحظة، نفحص الصورة...');
+  const f = pickPhoto(msg.photo);
+  return (await visionCheck(env, f, signPrompt(name), SIGN_MODEL, 15000)) || (await visionCheck(env, f, signPrompt(name), VISION_MODEL, 9000));
 }
 
 async function openDispute(env, msg, data) {
@@ -551,7 +569,7 @@ async function renameSignStep(env, msg, data) {
   if (!msg.photo) return send(env, chatId, 'أرسل صورة اللوحة (كصورة، مو ملف).');
   if (msg.forward_origin || msg.forward_date || msg.forward_from) return send(env, chatId, 'لا تحوّل صورة. صوّر اللوحة بنفسك.');
   const big = msg.photo[msg.photo.length - 1];
-  const v = await visionCheck(env, pickPhoto(msg.photo), signPrompt(data.name), SIGN_MODEL);
+  const v = await signCheck(env, msg, data.name);
   if (!v) return send(env, chatId, 'ما قدرنا نفحص الصورة الحين. أرسلها مرة ثانية بعد شوي.');
   const signText = String(v.sign_text || '').slice(0, 120);
   const fail = async (why) => { await clearState(env, chatId); await audit(env, chatId, 'rename_rejected', chatId, `${data.name} | ${why}`); return send(env, chatId, `⛔ ${why} ما تغيّر الاسم.`); };
