@@ -5,9 +5,13 @@ CREATE TABLE IF NOT EXISTS shops (
   maps_url TEXT,
   lat REAL,
   lon REAL,
-  status TEXT NOT NULL DEFAULT 'pending', -- pending | active | blocked
-  created_at INTEGER NOT NULL
+  status TEXT NOT NULL DEFAULT 'pending', -- active | blocked (pending = legacy, before auto-signup)
+  created_at INTEGER NOT NULL,
+  phone TEXT,          -- verified Saudi mobile, 9665XXXXXXXX (Telegram contact of the sender)
+  verified_at INTEGER  -- when the live location + phone checks passed
 );
+-- One shop per phone number.
+CREATE UNIQUE INDEX IF NOT EXISTS shops_phone ON shops(phone) WHERE phone IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

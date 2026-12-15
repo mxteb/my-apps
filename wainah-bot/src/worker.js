@@ -65,6 +65,8 @@ const ADMIN_HELP =
   'أوامر المدير:\n' +
   '/stats — الأرقام\n' +
   '/shops — قائمة المحلات\n' +
+  '/block رقم — حظر محل أو مستخدم، و/unblock رقم لفك الحظر\n' +
+  '/zone — منطقة قبول المحلات (أرسل موقعك بعدها)\n' +
   '/export — ملف CSV بكل الطلبات\n' +
   '/broadcast نص — رسالة لكل المحلات النشطة\n' +
   'وأي صورة أو نص ترسله يصير طلب (مفيد لطلبات الواتساب).';
@@ -91,6 +93,7 @@ async function handleUpdate(env, update) {
   }
   if (text === '/shop') { await clearState(env, chatId); return startShopSignup(env, msg); }
   if (text === '/help') {
+    await clearState(env, chatId);
     const shop = await getShop(env, chatId);
     let t = shop && shop.status === 'active' ? SHOP_HELP : WELCOME;
     if (isAdmin(env, chatId)) t += '\n\n' + ADMIN_HELP;
@@ -105,11 +108,15 @@ async function handleUpdate(env, update) {
   const state = await getState(env, chatId);
   if (state) {
     if (state.kind === 'shop_name') return shopNameStep(env, msg);
+    if (state.kind === 'shop_phone') return shopPhoneStep(env, msg, state.data);
     if (state.kind === 'shop_loc') return shopLocStep(env, msg, state.data);
+    if (state.kind === 'zone') return zoneStep(env, msg);
     if (state.kind === 'price') return priceStep(env, msg, state.data);
   }
 
   if (msg.photo || text) {
+    const me = await getShop(env, chatId);
+    if (me && me.status === 'blocked') return send(env, chatId, 'حسابك موقوف.');
     if (text.startsWith('/')) return send(env, chatId, 'ما عرفت الأمر. أرسل /help');
     return createRequest(env, msg);
   }
@@ -117,12 +124,65 @@ async function handleUpdate(env, update) {
 }
 
 // ---------------------------------------------------------------- shop signup
+// Fully automatic: a shop is accepted only if (1) it shares its own Saudi phone number
+// through Telegram's contact button and (2) it shares a LIVE location from inside the
+// shops-street zone. Everything else is rejected automatically. The admin only gets a report.
+
+// Default zone: Dammam (wide). Tighten it with /zone (admin) or ZONE_LAT/ZONE_LON/ZONE_RADIUS_M vars.
+const DEFAULT_ZONE = { lat: 26.4207, lon: 50.0888, radius: 20000 };
+const MAX_SIGNUP_FAILS_PER_DAY = 5;
+
+function distanceM(lat1, lon1, lat2, lon2) {
+  const R = 6371000, rad = (d) => (d * Math.PI) / 180;
+  const dLat = rad(lat2 - lat1), dLon = rad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return Math.round(2 * R * Math.asin(Math.sqrt(a)));
+}
+
+async function getZone(env) {
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'zone'").first();
+  if (row) { try { const z = JSON.parse(row.value); if (z && z.lat != null) return z; } catch (_) { /* ignore */ } }
+  return {
+    lat: env.ZONE_LAT != null ? Number(env.ZONE_LAT) : DEFAULT_ZONE.lat,
+    lon: env.ZONE_LON != null ? Number(env.ZONE_LON) : DEFAULT_ZONE.lon,
+    radius: env.ZONE_RADIUS_M != null ? Number(env.ZONE_RADIUS_M) : DEFAULT_ZONE.radius,
+  };
+}
+const setZone = (env, z) => env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('zone', ?)").bind(JSON.stringify(z)).run();
+
+// Saudi mobile in international form: 9665XXXXXXXX
+function normalizeSaPhone(raw) {
+  let d = String(raw || '').replace(/\D/g, '');
+  if (d.startsWith('00')) d = d.slice(2);
+  return /^9665\d{8}$/.test(d) ? d : null;
+}
+
+async function signupFails(env, chatId) {
+  const row = await env.DB.prepare('SELECT value FROM meta WHERE key = ?').bind(`signup_fail:${chatId}`).first();
+  if (!row) return { n: 0, since: now() };
+  const v = JSON.parse(row.value);
+  return now() - v.since > 86400 ? { n: 0, since: now() } : v;
+}
+async function addSignupFail(env, chatId) {
+  const v = await signupFails(env, chatId);
+  await env.DB.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
+    .bind(`signup_fail:${chatId}`, JSON.stringify({ n: v.n + 1, since: v.since })).run();
+}
+
+const PHONE_KB = { reply_markup: { keyboard: [[{ text: '📱 أرسل رقمي', request_contact: true }], [{ text: 'إلغاء' }]], resize_keyboard: true, one_time_keyboard: true } };
+const LIVE_LOC_HOWTO =
+  'الحين شارك «الموقع المباشر» وأنت داخل المحل:\n' +
+  '📎 (المرفقات) ← الموقع ← «مشاركة الموقع المباشر» ← اختر 15 دقيقة.\n\n' +
+  'لازم يكون موقع مباشر من جوالك، ما نقبل رابط ولا موقع محوّل ولا نقطة من الخريطة.';
+
 async function startShopSignup(env, msg) {
   const chatId = msg.chat.id;
   const shop = await getShop(env, chatId);
   if (shop && shop.status === 'active') return send(env, chatId, SHOP_HELP);
-  if (shop && shop.status === 'pending') return send(env, chatId, 'طلب تسجيل محلك وصلنا، وبنفعّله قريب إن شاء الله ⏳');
   if (shop && shop.status === 'blocked') return send(env, chatId, 'ما نقدر نسجّل هالحساب. تواصل معنا لو فيه خطأ.');
+  if ((await signupFails(env, chatId)).n >= MAX_SIGNUP_FAILS_PER_DAY) {
+    return send(env, chatId, 'حاولت كثير اليوم. جرّب بكرة إن شاء الله.');
+  }
   await setState(env, chatId, 'shop_name');
   return send(env, chatId, 'حياك 🌟 وش اسم المحل؟ (مثل: عالم الجوال - شارع الملك سعود)');
 }
@@ -130,31 +190,63 @@ async function startShopSignup(env, msg) {
 async function shopNameStep(env, msg) {
   const chatId = msg.chat.id;
   const name = (msg.text || '').trim();
-  if (!name || name.length > 80) return send(env, chatId, 'اكتب اسم المحل نص قصير لو سمحت.');
-  await setState(env, chatId, 'shop_loc', { name });
-  return send(env, chatId,
-    'تمام. الحين أرسل موقع المحل: اضغط الزر تحت وأنت في المحل، أو الصق رابط قوقل ماب.',
-    { reply_markup: { keyboard: [[{ text: '📍 أرسل موقعي الحالي', request_location: true }], [{ text: 'تخطي' }]], resize_keyboard: true, one_time_keyboard: true } });
+  if (!name || name.length > 80 || name.startsWith('/')) return send(env, chatId, 'اكتب اسم المحل نص قصير لو سمحت.');
+  await setState(env, chatId, 'shop_phone', { name });
+  return send(env, chatId, 'تمام. الحين اضغط «📱 أرسل رقمي» تحت عشان نتأكد من رقم المحل (لازم رقم سعودي).', PHONE_KB);
+}
+
+async function shopPhoneStep(env, msg, data) {
+  const chatId = msg.chat.id;
+  if (!msg.contact) return send(env, chatId, 'اضغط زر «📱 أرسل رقمي» تحت، لا تكتب الرقم.', PHONE_KB);
+  if (!msg.from || msg.contact.user_id !== msg.from.id) {
+    return rejectSignup(env, msg, data, 'أرسل رقمك أنت بالزر، مو رقم شخص ثاني.', 'رقم شخص ثاني');
+  }
+  const phone = normalizeSaPhone(msg.contact.phone_number);
+  if (!phone) return rejectSignup(env, msg, data, 'نقبل أرقام الجوال السعودية بس (+966 5…).', 'رقم غير سعودي');
+  const taken = await env.DB.prepare('SELECT chat_id FROM shops WHERE phone = ? AND chat_id != ?').bind(phone, chatId).first();
+  if (taken) return rejectSignup(env, msg, { ...data, phone }, 'هالرقم مسجّل لمحل ثاني. كل رقم يسجّل محل واحد بس.', 'الرقم مسجّل لمحل ثاني');
+  await setState(env, chatId, 'shop_loc', { ...data, phone });
+  return send(env, chatId, LIVE_LOC_HOWTO, { reply_markup: { keyboard: [[{ text: 'إلغاء' }]], resize_keyboard: true } });
 }
 
 async function shopLocStep(env, msg, data) {
   const chatId = msg.chat.id;
-  let lat = null, lon = null, maps = null;
-  if (msg.location) { lat = msg.location.latitude; lon = msg.location.longitude; }
-  else if (msg.text && /https?:\/\//.test(msg.text)) { maps = msg.text.trim().slice(0, 300); }
-  else if (msg.text && msg.text.trim() === 'تخطي') { /* no location */ }
-  else return send(env, chatId, 'أرسل الموقع بالزر، أو رابط قوقل ماب، أو اكتب «تخطي».');
+  if (msg.forward_origin || msg.forward_date || msg.forward_from) {
+    return send(env, chatId, 'لا تحوّل موقع. شارك موقعك المباشر أنت.\n\n' + LIVE_LOC_HOWTO);
+  }
+  if (msg.venue || !msg.location) return send(env, chatId, LIVE_LOC_HOWTO);
+  if (!msg.location.live_period) {
+    return send(env, chatId, 'هذا موقع ثابت. نحتاج «الموقع المباشر» عشان نتأكد إنك في المحل.\n\n' + LIVE_LOC_HOWTO);
+  }
+  const { latitude: lat, longitude: lon } = msg.location;
+  const zone = await getZone(env);
+  const dist = distanceM(lat, lon, zone.lat, zone.lon);
+  if (dist > zone.radius) {
+    return rejectSignup(env, msg, { ...data, lat, lon, dist },
+      'موقعك برا منطقة المحلات المشتركة حاليًا، فما نقدر نسجّل المحل. لو أنت داخل المحل وصار خطأ، أرسل /shop وأنت داخله.',
+      `الموقع برا المنطقة (${(dist / 1000).toFixed(1)} كم)`);
+  }
 
   const username = msg.from && msg.from.username ? msg.from.username : null;
-  await env.DB.prepare('INSERT OR REPLACE INTO shops (chat_id, name, username, maps_url, lat, lon, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-    .bind(chatId, data.name, username, maps, lat, lon, 'pending', now()).run();
+  await env.DB.prepare(`INSERT OR REPLACE INTO shops (chat_id, name, username, maps_url, lat, lon, status, created_at, phone, verified_at)
+    VALUES (?, ?, ?, NULL, ?, ?, 'active', ?, ?, ?)`)
+    .bind(chatId, data.name, username, lat, lon, now(), data.phone, now()).run();
   await clearState(env, chatId);
-  await send(env, chatId, 'وصلنا طلب تسجيل محلك ✅ بنفعّله قريب، وبعدها توصلك طلبات العملاء هنا.', removeKb);
-
-  const link = mapsLink({ lat, lon, maps_url: maps });
+  await send(env, chatId, `تم تفعيل محلك «${data.name}» 🎉 (تقدر توقف مشاركة الموقع الحين)\n\n${SHOP_HELP}`, removeKb);
   return send(env, env.ADMIN_ID,
-    `🏪 محل جديد يبي يسجّل:\n${data.name}${username ? ' (@' + username + ')' : ''}\n${link || 'بدون موقع'}`,
-    kb([[{ text: '✅ تفعيل', callback_data: `ap:${chatId}` }, { text: '⛔ رفض', callback_data: `rj:${chatId}` }]]));
+    `🏪 محل جديد تفعّل تلقائيًا ✅\n${data.name}${username ? ' (@' + username + ')' : ''}\n📱 +${data.phone}\n` +
+    `📍 ${mapsLink({ lat, lon })} (${dist} م من مركز المنطقة)\nللحظر: /block ${chatId}`);
+}
+
+async function rejectSignup(env, msg, data, userText, reason) {
+  const chatId = msg.chat.id;
+  await clearState(env, chatId);
+  await addSignupFail(env, chatId);
+  await send(env, chatId, `⛔ ${userText}`, removeKb);
+  const username = msg.from && msg.from.username ? msg.from.username : null;
+  const loc = data.lat != null ? `\n📍 ${mapsLink(data)}` : '';
+  return send(env, env.ADMIN_ID,
+    `🚫 رفض تلقائي لتسجيل محل: ${reason}\n${data.name || ''}${username ? ' (@' + username + ')' : ''} — ${chatId}${data.phone ? '\n📱 +' + data.phone : ''}${loc}`);
 }
 
 // ---------------------------------------------------------------- requests
@@ -273,6 +365,16 @@ async function handleCallback(env, cq) {
 }
 
 // ---------------------------------------------------------------- admin
+async function zoneStep(env, msg) {
+  const chatId = msg.chat.id;
+  if (!isAdmin(env, chatId) || !msg.location) { await clearState(env, chatId); return send(env, chatId, 'ما تغيّرت المنطقة.'); }
+  const z = await getZone(env);
+  const nz = { lat: msg.location.latitude, lon: msg.location.longitude, radius: z.radius };
+  await setZone(env, nz);
+  await clearState(env, chatId);
+  return send(env, chatId, `✅ مركز المنطقة صار ${mapsLink(nz)} بنصف قطر ${nz.radius} م.`);
+}
+
 async function handleAdminCommand(env, chatId, text) {
   const db = env.DB;
   if (text === '/stats') {
@@ -300,7 +402,7 @@ async function handleAdminCommand(env, chatId, text) {
     const rows = (await db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM offers o WHERE o.shop_id = s.chat_id) AS replies
       FROM shops s ORDER BY status, created_at`).all()).results;
     if (!rows.length) { await send(env, chatId, 'ما فيه محلات مسجّلة للحين. أرسل للمحلات رابط البوت مع /shop'); return true; }
-    const lines = rows.map((s) => `${s.status === 'active' ? '🟢' : s.status === 'pending' ? '🟡' : '🔴'} ${s.name} — ${s.replies} رد`);
+    const lines = rows.map((s) => `${s.status === 'active' ? '🟢' : s.status === 'pending' ? '🟡' : '🔴'} ${s.name} — ${s.replies} رد — ${s.chat_id}${s.phone ? ' — +' + s.phone : ''}`);
     await send(env, chatId, lines.join('\n').slice(0, 4000));
     return true;
   }
@@ -322,6 +424,37 @@ async function handleAdminCommand(env, chatId, text) {
     form.append('chat_id', String(chatId));
     form.append('document', new Blob([csv], { type: 'text/csv' }), `wainah_requests_${new Date().toISOString().slice(0, 10)}.csv`);
     await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendDocument`, { method: 'POST', body: form });
+    return true;
+  }
+  if (text.startsWith('/block') || text.startsWith('/unblock')) {
+    const unblock = text.startsWith('/unblock');
+    const id = Number(text.split(/\s+/)[1]);
+    if (!id) { await send(env, chatId, 'اكتب الرقم بعد الأمر، مثل: /block 123456 (الأرقام تطلع في /shops)'); return true; }
+    const shop = await getShop(env, id);
+    if (unblock) {
+      if (!shop) { await send(env, chatId, 'غير موجود.'); return true; }
+      await db.prepare("UPDATE shops SET status = 'active' WHERE chat_id = ?").bind(id).run();
+      await send(env, chatId, `✅ فكّيت الحظر: ${shop.name}`);
+      return true;
+    }
+    if (shop) await db.prepare("UPDATE shops SET status = 'blocked' WHERE chat_id = ?").bind(id).run();
+    else await db.prepare("INSERT INTO shops (chat_id, name, status, created_at) VALUES (?, ?, 'blocked', ?)").bind(id, 'مستخدم محظور', now()).run();
+    await send(env, chatId, `⛔ حظرت: ${shop ? shop.name : id}`);
+    return true;
+  }
+  if (text.startsWith('/zone')) {
+    const z = await getZone(env);
+    const parts = text.split(/\s+/).slice(1);
+    if (parts.length === 1 && Number(parts[0]) > 0) {
+      await setZone(env, { ...z, radius: Math.round(Number(parts[0])) });
+      await send(env, chatId, `✅ نصف قطر المنطقة صار ${Math.round(Number(parts[0]))} م.`);
+      return true;
+    }
+    await setState(env, chatId, 'zone');
+    await send(env, chatId,
+      `المنطقة الحالية: ${mapsLink(z)} بنصف قطر ${z.radius} م.
+
+لتغيير المركز أرسل موقع (📎 ← الموقع) وسط شارع المحلات. ولتغيير نصف القطر: /zone 800`);
     return true;
   }
   if (text.startsWith('/broadcast')) {
@@ -389,6 +522,7 @@ async function withDefaults(env, origin) {
     ADMIN_ID: env.ADMIN_ID || DEFAULT_ADMIN_ID,
     PUBLIC_URL: env.PUBLIC_URL || origin || null,
     WEBHOOK_SECRET: secret,
+    ZONE_LAT: env.ZONE_LAT, ZONE_LON: env.ZONE_LON, ZONE_RADIUS_M: env.ZONE_RADIUS_M,
   };
 }
 
