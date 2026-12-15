@@ -4,6 +4,9 @@
 
 const FOLLOWUP_AFTER_SEC = 2 * 60 * 60; // ask the customer "did you find it?" after 2 hours
 const MAX_OFFERS_TO_CUSTOMER = 5;
+const REQUEST_COOLDOWN_SEC = 30;
+const MAX_REQUESTS_PER_DAY = 10;
+const MAX_PRICE_SAR = 20000;
 const STATE_TTL_SEC = 60 * 60;
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -54,7 +57,8 @@ const WELCOME =
   'هلا فيك في «وينه؟» 👋\n\n' +
   'تدوّر قطعة جوال أو ساعة أو إكسسوار وما لقيتها؟\n' +
   'أرسل صورتها أو اكتب اسمها هنا، ونرسل طلبك لمحلات الجوالات المشتركة، واللي عنده يرد عليك بالسعر والموقع.\n\n' +
-  'صاحب محل؟ أرسل /shop عشان تسجّل محلك وتوصلك طلبات العملاء.';
+  'صاحب محل؟ أرسل /shop عشان تسجّل محلك وتوصلك طلبات العملاء.\n' +
+  'محلك مسجّل باسم غيرك؟ /claim — وللتواصل مع الإدارة: /support';
 
 const SHOP_HELP =
   'أنت مسجّل كمحل ✅\n' +
@@ -67,6 +71,8 @@ const ADMIN_HELP =
   '/shops — قائمة المحلات\n' +
   '/block رقم — حظر محل أو مستخدم، و/unblock رقم لفك الحظر\n' +
   '/zone — منطقة قبول المحلات (أرسل موقعك بعدها)\n' +
+  '/reply رقم نص — رد على رسالة دعم\n' +
+  '/log — آخر الأحداث (تسجيل، حظر، اعتراضات)\n' +
   '/export — ملف CSV بكل الطلبات\n' +
   '/broadcast نص — رسالة لكل المحلات النشطة\n' +
   'وأي صورة أو نص ترسله يصير طلب (مفيد لطلبات الواتساب).';
@@ -92,6 +98,14 @@ async function handleUpdate(env, update) {
     return send(env, chatId, WELCOME);
   }
   if (text === '/shop') { await clearState(env, chatId); return startShopSignup(env, msg); }
+  if (text === '/claim') { await clearState(env, chatId); return startShopSignup(env, msg, true); }
+  if (text.startsWith('/support') && !isAdmin(env, chatId)) {
+    await clearState(env, chatId);
+    const body = text.replace('/support', '').trim();
+    if (body) return supportStep(env, { ...msg, text: body });
+    await setState(env, chatId, 'support');
+    return send(env, chatId, 'اكتب رسالتك للإدارة (مشكلة، اعتراض، أو أي ملاحظة) وبنوصلها لهم:');
+  }
   if (text === '/help') {
     await clearState(env, chatId);
     const shop = await getShop(env, chatId);
@@ -107,7 +121,9 @@ async function handleUpdate(env, update) {
 
   const state = await getState(env, chatId);
   if (state) {
-    if (state.kind === 'shop_name') return shopNameStep(env, msg);
+    if (state.kind === 'shop_name') return shopNameStep(env, msg, state.data);
+    if (state.kind === 'shop_sign') return shopSignStep(env, msg, state.data);
+    if (state.kind === 'support') return supportStep(env, msg);
     if (state.kind === 'shop_phone') return shopPhoneStep(env, msg, state.data);
     if (state.kind === 'shop_loc') return shopLocStep(env, msg, state.data);
     if (state.kind === 'zone') return zoneStep(env, msg);
@@ -121,6 +137,94 @@ async function handleUpdate(env, update) {
     return createRequest(env, msg);
   }
   return send(env, chatId, 'أرسل صورة القطعة أو اكتب اسمها 🙏');
+}
+
+// ---------------------------------------------------------------- AI image checks (Workers AI)
+const VISION_MODEL = '@cf/mistralai/mistral-small-3.1-24b-instruct'; // fast, for customer photos
+const SIGN_MODEL = '@cf/qwen/qwen3.8-27b'; // slower but reads Arabic signs better; used once per signup
+const MAX_IMAGE_STRIKES = 2;
+
+const REQUEST_PHOTO_PROMPT =
+  'A customer sent this photo to a bot that asks phone shops whether they have an item. ' +
+  'Reply ONLY with JSON: {"inappropriate":bool,"phone_related":bool}. ' +
+  'inappropriate=true for nudity, sexual or suggestive content, gore, violence, weapons aimed at people, hate symbols, drugs, or obscene gestures/text. ' +
+  'phone_related=true if it shows a phone, tablet, smartwatch, earphones, speaker, charger, cable, case, screen protector, spare part, ' +
+  'any electronics accessory, its box, or a screenshot of one.';
+
+const signPrompt = (name) =>
+  `A phone shop is registering. The owner typed the shop name: "${name.replace(/"/g, "'")}". This photo should be the shop's storefront sign. ` +
+  'Reply ONLY with JSON: {"inappropriate":bool,"is_shop_sign":bool,"phone_or_electronics_shop":bool,"sign_text":string,"name_matches":bool}. ' +
+  'is_shop_sign=true only for a real photo of a physical shop sign/storefront (not a screenshot, drawing, or a sign on a screen). ' +
+  'phone_or_electronics_shop=true if the sign shows it sells or repairs phones, electronics, or accessories. ' +
+  'sign_text = the main shop name written on the sign (keep the original language). ' +
+  'name_matches=true if the typed name and the sign name refer to the same shop, allowing Arabic/English translation or transliteration and small spelling differences.';
+
+function toBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+// Picks a mid-size version of a Telegram photo (enough detail, small download).
+function pickPhoto(photos) {
+  const fit = photos.filter((p) => !p.width || Math.max(p.width, p.height) <= 1280);
+  return (fit.length ? fit[fit.length - 1] : photos[0]).file_id;
+}
+
+// Returns the parsed JSON verdict, or null if the check could not run.
+async function visionCheck(env, fileId, prompt, model = VISION_MODEL) {
+  if (!env.AI) return null;
+  try {
+    const f = await tg(env, 'getFile', { file_id: fileId });
+    if (!f || !f.ok) return null;
+    const res = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${f.result.file_path}`);
+    const ext = (f.result.file_path.split('.').pop() || 'jpg').toLowerCase();
+    const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+    const url = `data:${mime};base64,${toBase64(await res.arrayBuffer())}`;
+    const out = await env.AI.run(model, {
+      messages: [{ role: 'user', content: [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url } }] }],
+      max_tokens: 200, temperature: 0,
+    });
+    const raw = String(out?.response ?? out?.choices?.[0]?.message?.content ?? '');
+    const m = raw.match(/\{[\s\S]*\}/);
+    return m ? JSON.parse(m[0]) : null;
+  } catch (e) {
+    console.log('vision error', e && e.stack);
+    return null;
+  }
+}
+
+async function counter(env, key) {
+  const row = await env.DB.prepare('SELECT value FROM meta WHERE key = ?').bind(key).first();
+  return row ? Number(row.value) || 0 : 0;
+}
+async function bump(env, key) {
+  const n = (await counter(env, key)) + 1;
+  await env.DB.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').bind(key, String(n)).run();
+  return n;
+}
+
+// Audit log of key actions (signups, blocks, disputes, moderation). See /log.
+const audit = (env, actor, action, target, detail = '') =>
+  env.DB.prepare('INSERT INTO audit (at, actor, action, target, detail) VALUES (?, ?, ?, ?, ?)')
+    .bind(now(), String(actor ?? ''), action, String(target ?? ''), String(detail).slice(0, 300)).run()
+    .catch((e) => console.log('audit error', e && e.message));
+
+async function blockAccount(env, id) {
+  const shop = await getShop(env, id);
+  if (shop) await env.DB.prepare("UPDATE shops SET status = 'blocked' WHERE chat_id = ?").bind(id).run();
+  else await env.DB.prepare("INSERT INTO shops (chat_id, name, status, created_at) VALUES (?, ?, 'blocked', ?)").bind(id, 'مستخدم محظور', now()).run();
+  return shop;
+}
+
+// Arabic/Latin name normalization for duplicate detection.
+function normName(t) {
+  return String(t || '').toLowerCase()
+    .replace(/[ً-ْـ]/g, '')
+    .replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')
+    .replace(/(^|\s)(محل|محلات|مؤسسة|موسسه|shop|store)(?=\s|$)/g, ' ')
+    .replace(/[^\p{L}\p{N}]/gu, '');
 }
 
 // ---------------------------------------------------------------- shop signup
@@ -175,23 +279,27 @@ const LIVE_LOC_HOWTO =
   '📎 (المرفقات) ← الموقع ← «مشاركة الموقع المباشر» ← اختر 15 دقيقة.\n\n' +
   'لازم يكون موقع مباشر من جوالك، ما نقبل رابط ولا موقع محوّل ولا نقطة من الخريطة.';
 
-async function startShopSignup(env, msg) {
+async function startShopSignup(env, msg, claim = false) {
   const chatId = msg.chat.id;
+  if (await env.DB.prepare('SELECT 1 FROM meta WHERE key = ?').bind(`claim:${chatId}`).first()) {
+    return send(env, chatId, 'عندك اعتراض قيد المراجعة عند الإدارة ⏳');
+  }
   const shop = await getShop(env, chatId);
   if (shop && shop.status === 'active') return send(env, chatId, SHOP_HELP);
   if (shop && shop.status === 'blocked') return send(env, chatId, 'ما نقدر نسجّل هالحساب. تواصل معنا لو فيه خطأ.');
   if ((await signupFails(env, chatId)).n >= MAX_SIGNUP_FAILS_PER_DAY) {
     return send(env, chatId, 'حاولت كثير اليوم. جرّب بكرة إن شاء الله.');
   }
-  await setState(env, chatId, 'shop_name');
+  await setState(env, chatId, 'shop_name', { claim });
+  if (claim) await send(env, chatId, 'محلك مسجّل باسم غيرك؟ بنتحقق إنك صاحبه بنفس خطوات التسجيل (رقمك، وصورة اللوحة، وموقعك المباشر من المحل)، وبعدها الإدارة تقرر.');
   return send(env, chatId, 'حياك 🌟 وش اسم المحل؟ (مثل: عالم الجوال - شارع الملك سعود)');
 }
 
-async function shopNameStep(env, msg) {
+async function shopNameStep(env, msg, prev = {}) {
   const chatId = msg.chat.id;
   const name = (msg.text || '').trim();
   if (!name || name.length > 80 || name.startsWith('/')) return send(env, chatId, 'اكتب اسم المحل نص قصير لو سمحت.');
-  await setState(env, chatId, 'shop_phone', { name });
+  await setState(env, chatId, 'shop_phone', { ...prev, name });
   return send(env, chatId, 'تمام. الحين اضغط «📱 أرسل رقمي» تحت عشان نتأكد من رقم المحل (لازم رقم سعودي).', PHONE_KB);
 }
 
@@ -205,8 +313,55 @@ async function shopPhoneStep(env, msg, data) {
   if (!phone) return rejectSignup(env, msg, data, 'نقبل أرقام الجوال السعودية بس (+966 5…).', 'رقم غير سعودي');
   const taken = await env.DB.prepare('SELECT chat_id FROM shops WHERE phone = ? AND chat_id != ?').bind(phone, chatId).first();
   if (taken) return rejectSignup(env, msg, { ...data, phone }, 'هالرقم مسجّل لمحل ثاني. كل رقم يسجّل محل واحد بس.', 'الرقم مسجّل لمحل ثاني');
-  await setState(env, chatId, 'shop_loc', { ...data, phone });
+  await setState(env, chatId, 'shop_sign', { ...data, phone });
+  return send(env, chatId, '📸 الحين صوّر لوحة المحل من برا (اللوحة اللي عليها اسم المحل) وأرسلها هنا. لازم تكون صورة حقيقية مو من النت.',
+    { reply_markup: { keyboard: [[{ text: 'إلغاء' }]], resize_keyboard: true } });
+}
+
+async function shopSignStep(env, msg, data) {
+  const chatId = msg.chat.id;
+  if (!msg.photo) return send(env, chatId, 'أرسل صورة لوحة المحل (كصورة، مو ملف).');
+  if (msg.forward_origin || msg.forward_date || msg.forward_from) return send(env, chatId, 'لا تحوّل صورة. صوّر اللوحة بنفسك وأرسلها.');
+  const big = msg.photo[msg.photo.length - 1];
+  const v = await visionCheck(env, pickPhoto(msg.photo), signPrompt(data.name), SIGN_MODEL);
+  if (!v) return send(env, chatId, 'ما قدرنا نفحص الصورة الحين. أرسلها مرة ثانية بعد شوي.');
+  const d = { ...data, sign_file_id: big.file_id, sign_unique_id: big.file_unique_id || null, sign_text: String(v.sign_text || '').slice(0, 120) };
+  if (v.inappropriate) return rejectSignup(env, msg, d, 'الصورة غير لائقة.', 'صورة لوحة غير لائقة');
+  if (!v.is_shop_sign) return rejectSignup(env, msg, d, 'ما بانت لوحة محل في الصورة. صوّر لوحة المحل من برا وجرّب /shop مرة ثانية.', 'الصورة مو لوحة محل');
+  if (!v.phone_or_electronics_shop) return rejectSignup(env, msg, d, 'اللوحة ما تبين إنه محل جوالات أو إلكترونيات.', `اللوحة مو محل جوالات («${d.sign_text}»)`);
+  if (!v.name_matches) return rejectSignup(env, msg, d, `اسم المحل اللي كتبته ما يطابق اللوحة («${d.sign_text}»). اكتب الاسم زي ما هو على اللوحة وجرّب /shop.`, `الاسم ما يطابق اللوحة («${d.sign_text}»)`);
+
+  // Same shop already registered by another account? -> dispute (owner decides), not auto-accept.
+  const shops = (await env.DB.prepare("SELECT chat_id, name, sign_text, sign_unique_id FROM shops WHERE status = 'active' AND chat_id != ?").bind(chatId).all()).results;
+  const keys = [normName(d.name), normName(d.sign_text)].filter(Boolean);
+  const dup = shops.find((s) => (d.sign_unique_id && s.sign_unique_id === d.sign_unique_id) ||
+    [normName(s.name), normName(s.sign_text)].some((k) => k && keys.includes(k)));
+  if (dup) d.dupOf = dup.chat_id;
+
+  await setState(env, chatId, 'shop_loc', d);
   return send(env, chatId, LIVE_LOC_HOWTO, { reply_markup: { keyboard: [[{ text: 'إلغاء' }]], resize_keyboard: true } });
+}
+
+async function openDispute(env, msg, data) {
+  const chatId = msg.chat.id;
+  await audit(env, chatId, 'dispute_opened', data.dupOf, data.name);
+  const old = await getShop(env, data.dupOf);
+  await env.DB.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').bind(`claim:${chatId}`, JSON.stringify({ ...data, username: msg.from?.username || null, at: now() })).run();
+  await clearState(env, chatId);
+  await send(env, chatId, 'هالمحل مسجّل عندنا من حساب ثاني. رفعنا طلبك للإدارة تراجعه، وبنرد عليك قريب إن شاء الله.', removeKb);
+  const line = (s, tag) => `${tag}: ${s.name}${s.username ? ' (@' + s.username + ')' : ''} — ${s.chat_id ?? chatId}\n📱 +${s.phone || '—'}\n📍 ${mapsLink(s) || '—'}${s.created_at ? '\n🗓 ' + new Date(s.created_at * 1000).toISOString().slice(0, 10) : ''}`;
+  if (old && old.sign_file_id) await tg(env, 'sendPhoto', { chat_id: env.ADMIN_ID, photo: old.sign_file_id, caption: 'لوحة المسجّل الحالي' });
+  if (data.sign_file_id) await tg(env, 'sendPhoto', { chat_id: env.ADMIN_ID, photo: data.sign_file_id, caption: 'لوحة صاحب الاعتراض' });
+  return send(env, env.ADMIN_ID,
+    `⚖️ اعتراض على محل مسجّل\n\n${line(old || { name: '?' , chat_id: data.dupOf }, '1️⃣ المسجّل الحالي')}\n\n${line({ ...data, username: msg.from?.username, chat_id: chatId }, '2️⃣ صاحب الاعتراض')}\n\nالاثنين عدّوا فحص الرقم والموقع واللوحة. مين صاحب المحل؟`,
+    kb([[{ text: '1️⃣ أبقِ الحالي', callback_data: `dk:${chatId}` }, { text: '2️⃣ انقله للمعترض', callback_data: `dt:${chatId}` }]]));
+}
+
+async function activateShop(env, chatId, d, username) {
+  await audit(env, chatId, 'shop_active', chatId, `${d.name} | +${d.phone} | ${d.sign_text || ''}`);
+  await env.DB.prepare(`INSERT OR REPLACE INTO shops (chat_id, name, username, maps_url, lat, lon, status, created_at, phone, verified_at, sign_text, sign_file_id, sign_unique_id)
+    VALUES (?, ?, ?, NULL, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`)
+    .bind(chatId, d.name, username, d.lat, d.lon, now(), d.phone, now(), d.sign_text || null, d.sign_file_id || null, d.sign_unique_id || null).run();
 }
 
 async function shopLocStep(env, msg, data) {
@@ -227,19 +382,19 @@ async function shopLocStep(env, msg, data) {
       `الموقع برا المنطقة (${(dist / 1000).toFixed(1)} كم)`);
   }
 
+  if (data.dupOf) return openDispute(env, msg, { ...data, lat, lon });
   const username = msg.from && msg.from.username ? msg.from.username : null;
-  await env.DB.prepare(`INSERT OR REPLACE INTO shops (chat_id, name, username, maps_url, lat, lon, status, created_at, phone, verified_at)
-    VALUES (?, ?, ?, NULL, ?, ?, 'active', ?, ?, ?)`)
-    .bind(chatId, data.name, username, lat, lon, now(), data.phone, now()).run();
+  await activateShop(env, chatId, { ...data, lat, lon }, username);
   await clearState(env, chatId);
   await send(env, chatId, `تم تفعيل محلك «${data.name}» 🎉 (تقدر توقف مشاركة الموقع الحين)\n\n${SHOP_HELP}`, removeKb);
   return send(env, env.ADMIN_ID,
     `🏪 محل جديد تفعّل تلقائيًا ✅\n${data.name}${username ? ' (@' + username + ')' : ''}\n📱 +${data.phone}\n` +
-    `📍 ${mapsLink({ lat, lon })} (${dist} م من مركز المنطقة)\nللحظر: /block ${chatId}`);
+    `🪧 اللوحة: ${data.sign_text || '—'}\n📍 ${mapsLink({ lat, lon })} (${dist} م من مركز المنطقة)\nللحظر: /block ${chatId}`);
 }
 
 async function rejectSignup(env, msg, data, userText, reason) {
   const chatId = msg.chat.id;
+  await audit(env, chatId, 'signup_rejected', chatId, `${data.name || ''} | ${reason}`);
   await clearState(env, chatId);
   await addSignupFail(env, chatId);
   await send(env, chatId, `⛔ ${userText}`, removeKb);
@@ -249,6 +404,23 @@ async function rejectSignup(env, msg, data, userText, reason) {
     `🚫 رفض تلقائي لتسجيل محل: ${reason}\n${data.name || ''}${username ? ' (@' + username + ')' : ''} — ${chatId}${data.phone ? '\n📱 +' + data.phone : ''}${loc}`);
 }
 
+// ---------------------------------------------------------------- support (user -> admin)
+const MAX_SUPPORT_PER_DAY = 3;
+async function supportStep(env, msg) {
+  const chatId = msg.chat.id;
+  await clearState(env, chatId);
+  const body = (msg.text || msg.caption || '').trim().slice(0, 1500);
+  if (!body) return send(env, chatId, 'أرسل رسالتك كنص لو سمحت: /support نص الرسالة');
+  const key = `support:${chatId}:${new Date().toISOString().slice(0, 10)}`;
+  if ((await counter(env, key)) >= MAX_SUPPORT_PER_DAY) return send(env, chatId, 'وصلنا منك رسائل كثيرة اليوم، بنرد عليها إن شاء الله.');
+  await bump(env, key);
+  const shop = await getShop(env, chatId);
+  const who = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || chatId;
+  await send(env, env.ADMIN_ID,
+    `📨 رسالة دعم من ${who}${msg.from?.username ? ' (@' + msg.from.username + ')' : ''} — ${chatId}${shop ? `\n🏪 ${shop.name} (${shop.status})` : ''}\n\n${body}\n\nللرد: /reply ${chatId} نص الرد`);
+  return send(env, chatId, 'وصلت رسالتك للإدارة ✅', removeKb);
+}
+
 // ---------------------------------------------------------------- requests
 async function createRequest(env, msg) {
   const chatId = msg.chat.id;
@@ -256,17 +428,47 @@ async function createRequest(env, msg) {
   const text = ((msg.caption || msg.text || '')).trim().slice(0, 500);
   if (!photo && text.length < 2) return send(env, chatId, 'اكتب اسم القطعة بشكل أوضح أو أرسل صورتها.');
 
+  // Rate limits: no flooding the shops.
+  if (!isAdmin(env, chatId)) {
+    const last = await counter(env, `last_req:${chatId}`);
+    if (now() - last < REQUEST_COOLDOWN_SEC) return send(env, chatId, 'لحظة 🙏 انتظر شوي قبل الطلب الجاي.');
+    const today = (await env.DB.prepare('SELECT COUNT(*) AS c FROM requests WHERE customer_id = ? AND created_at > ?').bind(chatId, now() - 86400).first()).c;
+    if (today >= MAX_REQUESTS_PER_DAY) return send(env, chatId, `وصلت الحد اليومي (${MAX_REQUESTS_PER_DAY} طلبات). جرّب بكرة إن شاء الله.`);
+  }
+
+  // Every photo is checked by AI before it reaches any shop.
+  if (photo) {
+    const v = await visionCheck(env, pickPhoto(msg.photo), REQUEST_PHOTO_PROMPT);
+    if (!v) return send(env, chatId, 'ما قدرنا نفحص الصورة الحين 🙏 اكتب اسم القطعة بدالها، أو أرسل الصورة بعد شوي.');
+    if (v.inappropriate) {
+      const n = await bump(env, `strike:${chatId}`);
+      await audit(env, 'ai', 'image_strike', chatId, `${n}/${MAX_IMAGE_STRIKES}`);
+      const who = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || chatId;
+      if (n >= MAX_IMAGE_STRIKES && !isAdmin(env, chatId)) {
+        await blockAccount(env, chatId);
+        await send(env, env.ADMIN_ID, `⛔ حظر تلقائي: ${who} — ${chatId} أرسل صور غير لائقة ${n} مرات. ما وصلت لأي محل.\nلفك الحظر: /unblock ${chatId}`);
+        return send(env, chatId, '⛔ تم إيقاف حسابك بسبب تكرار إرسال صور غير لائقة. لو تشوفه خطأ: /support');
+      }
+      await send(env, env.ADMIN_ID, `🚫 صورة غير لائقة من ${who} — ${chatId} (إنذار ${n}/${MAX_IMAGE_STRIKES}). ما وصلت لأي محل.`);
+      return send(env, chatId, `⚠️ الصورة غير لائقة وما أرسلناها لأي محل. هذا إنذار ${n} من ${MAX_IMAGE_STRIKES}، وبعدها يتوقف الحساب.`);
+    }
+    if (!v.phone_related) return send(env, chatId, 'الصورة ما يبان فيها قطعة جوال أو إكسسوار 🤔 أرسل صورة القطعة نفسها، أو اكتب اسمها.');
+  }
+
   const requester = await getShop(env, chatId);
   const fromShop = requester && requester.status === 'active' ? 1 : 0;
   const name = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || null;
 
+  await env.DB.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').bind(`last_req:${chatId}`, String(now())).run();
   const res = await env.DB.prepare('INSERT INTO requests (customer_id, customer_name, from_shop, text, photo_file_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
     .bind(chatId, name, fromShop, text || null, photo, now()).run();
   const reqId = res.meta.last_row_id;
 
   const shops = (await env.DB.prepare("SELECT chat_id FROM shops WHERE status = 'active' AND chat_id != ?").bind(chatId).all()).results;
   const caption = `🔎 طلب #${reqId}${fromShop ? ' (من محل زميل)' : ''}\n${text || '(القطعة في الصورة)'}\n\nعندك؟`;
-  const buttons = kb([[{ text: '✅ عندي', callback_data: `y:${reqId}` }, { text: '❌ ما عندي', callback_data: `n:${reqId}` }]]);
+  const rows = [[{ text: '✅ عندي', callback_data: `y:${reqId}` }, { text: '❌ ما عندي', callback_data: `n:${reqId}` }]];
+  if (photo) rows.push([{ text: '🚩 إخفاء الصورة', callback_data: `h:${reqId}` }]);
+  const buttons = kb(rows);
 
   let sent = 0;
   for (const s of shops) {
@@ -288,6 +490,8 @@ async function priceStep(env, msg, data) {
   const chatId = msg.chat.id;
   const price = (msg.text || '').trim().slice(0, 100);
   if (!price) return send(env, chatId, 'اكتب السعر (مثل: 35 ريال).');
+  const num = Number((price.replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).match(/\d+(\.\d+)?/) || [])[0]);
+  if (!num || num > MAX_PRICE_SAR) return send(env, chatId, 'اكتب السعر برقم واضح بالريال (مثل: 35 ريال).', { reply_markup: { force_reply: true } });
   await clearState(env, chatId);
   return recordOffer(env, chatId, data.reqId, 1, price);
 }
@@ -339,6 +543,35 @@ async function handleCallback(env, cq) {
     await answer('اكتب السعر');
     await setState(env, chatId, 'price', { reqId: id });
     return send(env, chatId, `كم سعرها عندك؟ (طلب #${id})\nاكتب السعر وأي ملاحظة، مثل: 35 ريال - أصلي`, { reply_markup: { force_reply: true } });
+  }
+
+  if (action === 'h') {
+    // Hides the photo for this shop only. Nobody gets blocked by shop flags.
+    await audit(env, chatId, 'hide_photo', id);
+    if (cq.message) await tg(env, 'deleteMessage', { chat_id: cq.message.chat.id, message_id: cq.message.message_id });
+    await answer('انخفت الصورة عندك');
+    return;
+  }
+
+  if ((action === 'dk' || action === 'dt') && isAdmin(env, chatId)) {
+    const row = await env.DB.prepare('SELECT value FROM meta WHERE key = ?').bind(`claim:${id}`).first();
+    if (!row) { await answer('الاعتراض انتهى'); await clearButtons(); return; }
+    const c = JSON.parse(row.value);
+    await env.DB.prepare('DELETE FROM meta WHERE key = ?').bind(`claim:${id}`).run();
+    await clearButtons();
+    await audit(env, chatId, action === 'dk' ? 'dispute_keep' : 'dispute_transfer', id, c.name);
+    if (action === 'dk') {
+      await answer('بقى الحالي');
+      await send(env, id, `بعد المراجعة، محل «${c.name}» يبقى مع المسجّل الحالي. لو عندك إثبات: /support`);
+      return send(env, chatId, `1️⃣ أبقيت المسجّل الحالي لـ «${c.name}».`);
+    }
+    const old = await getShop(env, c.dupOf);
+    if (old) await env.DB.prepare("UPDATE shops SET status = 'blocked' WHERE chat_id = ?").bind(c.dupOf).run();
+    await activateShop(env, id, c, c.username || null);
+    await answer('تم النقل');
+    await send(env, id, `تم تفعيل محلك «${c.name}» 🎉\n\n${SHOP_HELP}`);
+    if (old) await send(env, c.dupOf, `تم إيقاف تسجيل «${old.name}» بعد مراجعة اعتراض من صاحب المحل. لو تشوفه خطأ: /support`);
+    return send(env, chatId, `2️⃣ نقلت «${c.name}» لصاحب الاعتراض، وأوقفت الحساب القديم.`);
   }
 
   if (action === 'f1' || action === 'f0') {
@@ -433,13 +666,29 @@ async function handleAdminCommand(env, chatId, text) {
     const shop = await getShop(env, id);
     if (unblock) {
       if (!shop) { await send(env, chatId, 'غير موجود.'); return true; }
-      await db.prepare("UPDATE shops SET status = 'active' WHERE chat_id = ?").bind(id).run();
+      if (shop.phone) await db.prepare("UPDATE shops SET status = 'active' WHERE chat_id = ?").bind(id).run();
+      else await db.prepare('DELETE FROM shops WHERE chat_id = ?').bind(id).run(); // was a blocked customer, not a shop
+      await db.prepare('DELETE FROM meta WHERE key = ?').bind(`strike:${id}`).run();
+      await audit(env, chatId, 'unblock', id);
       await send(env, chatId, `✅ فكّيت الحظر: ${shop.name}`);
       return true;
     }
-    if (shop) await db.prepare("UPDATE shops SET status = 'blocked' WHERE chat_id = ?").bind(id).run();
-    else await db.prepare("INSERT INTO shops (chat_id, name, status, created_at) VALUES (?, ?, 'blocked', ?)").bind(id, 'مستخدم محظور', now()).run();
+    await blockAccount(env, id);
+    await audit(env, chatId, 'block', id);
     await send(env, chatId, `⛔ حظرت: ${shop ? shop.name : id}`);
+    return true;
+  }
+  if (text === '/log') {
+    const rows = (await db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT 25').all()).results;
+    const t = (x) => new Date((x + 3 * 3600) * 1000).toISOString().slice(5, 16).replace('T', ' ');
+    await send(env, chatId, rows.length ? rows.map((r) => `${t(r.at)} ${r.action} ${r.target} ${r.detail || ''}`).join('\n').slice(0, 4000) : 'السجل فاضي.');
+    return true;
+  }
+  if (text.startsWith('/reply')) {
+    const m = text.match(/^\/reply\s+(\d+)\s+([\s\S]+)/);
+    if (!m) { await send(env, chatId, 'الصيغة: /reply رقم_الحساب نص الرد'); return true; }
+    const r = await send(env, Number(m[1]), `📩 رد من الإدارة:\n${m[2].trim()}`);
+    await send(env, chatId, r && r.ok ? 'وصل الرد ✅' : 'ما وصل الرد (يمكن الحساب قافل البوت).');
     return true;
   }
   if (text.startsWith('/zone')) {
@@ -522,6 +771,7 @@ async function withDefaults(env, origin) {
     ADMIN_ID: env.ADMIN_ID || DEFAULT_ADMIN_ID,
     PUBLIC_URL: env.PUBLIC_URL || origin || null,
     WEBHOOK_SECRET: secret,
+    AI: env.AI,
     ZONE_LAT: env.ZONE_LAT, ZONE_LON: env.ZONE_LON, ZONE_RADIUS_M: env.ZONE_RADIUS_M,
   };
 }

@@ -15,3 +15,6 @@ database_id = "a2f53662-d43c-44d3-a202-5f9394f6c075"
 crons = ["*/15 * * * *"]
 
 # Secrets (never commit): BOT_TOKEN, WEBHOOK_SECRET
+
+[ai]
+binding = "AI"

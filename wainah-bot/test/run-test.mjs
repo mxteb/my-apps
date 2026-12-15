@@ -21,14 +21,26 @@ const DB = {
 };
 
 const calls = [];
-globalThis.fetch = async (url, opts) => {
+globalThis.fetch = async (url, opts = {}) => {
+  // file download: the "image bytes" are just the file_id, so the fake AI knows which photo it sees
+  if (url.includes('/file/bot')) { const id = url.split('/').pop().replace(/\.jpg$/, ''); return { arrayBuffer: async () => new TextEncoder().encode(id).buffer }; }
   const method = url.split('/').pop();
   const body = opts.body instanceof FormData ? { form: true } : JSON.parse(opts.body);
   calls.push({ method, ...body });
-  const result = method === 'getWebhookInfo' ? { url: '' } : { message_id: calls.length };
+  const result = method === 'getWebhookInfo' ? { url: '' } : method === 'getFile' ? { file_path: `photos/${body.file_id}.jpg` } : { message_id: calls.length };
   return { json: async () => ({ ok: true, result }) };
 };
-const env = { DB, BOT_TOKEN: 'x', ADMIN_ID: '1', WEBHOOK_SECRET: 's', PUBLIC_URL: 'https://w.example' };
+// Fake Workers AI: verdict per photo id. Unknown ids look like a clean phone part.
+const verdicts = {};
+const AI = { async run(model, input) {
+  const url = input.messages[0].content[1].image_url.url;
+  const id = Buffer.from(url.split(',')[1], 'base64').toString();
+  if (verdicts[id] === 'down') throw new Error('AI down');
+  return { response: '```json\n' + JSON.stringify(verdicts[id] || { inappropriate: false, phone_related: true }) + '\n```' };
+} };
+const env = { DB, AI, BOT_TOKEN: 'x', ADMIN_ID: '1', WEBHOOK_SECRET: 's', PUBLIC_URL: 'https://w.example' };
+const goodSign = (text) => ({ inappropriate: false, is_shop_sign: true, phone_or_electronics_shop: true, sign_text: text, name_matches: true });
+const photo = (id) => ({ photo: [{ file_id: id + '_s', width: 90, height: 90 }, { file_id: id, file_unique_id: 'u_' + id, width: 800, height: 600 }] });
 const to = (id) => calls.filter((c) => String(c.chat_id) === String(id));
 const last = (id) => to(id).at(-1);
 const msg = (id, extra) => handleUpdate(env, { message: { chat: { id, type: 'private' }, from: { id, first_name: 'U' + id, username: 'u' + id }, ...extra } });
@@ -42,6 +54,9 @@ for (const [id, name, phone] of [[101, 'محل أ', '+966501111111'], [102, 'م�
   await msg(id, { text: name });
   assert.ok(last(id).reply_markup.keyboard[0][0].request_contact);
   await msg(id, contact(id, phone));
+  assert.match(last(id).text, /لوحة المحل/);
+  verdicts['sign' + id] = goodSign(name);
+  await msg(id, photo('sign' + id));
   assert.match(last(id).text, /الموقع المباشر/);
   await msg(id, live(26.43, 50.1));
   assert.match(last(id).text, /تم تفعيل محلك/);
@@ -68,6 +83,7 @@ await msg(203, contact(203, '+966501111111'));
 assert.match(last(203).text, /مسجّل لمحل ثاني/); assert.equal(status(203), undefined);
 // static location, link, forwarded location: asked again; then outside the zone: rejected
 await msg(204, { text: '/shop' }); await msg(204, { text: 'س' }); await msg(204, contact(204, '+966504444444'));
+verdicts.sign204 = goodSign('س'); await msg(204, photo('sign204'));
 await msg(204, { location: { latitude: 26.43, longitude: 50.1 } });
 assert.match(last(204).text, /موقع ثابت/);
 await msg(204, { text: 'https://maps.google.com/?q=26.43,50.1' });
@@ -89,10 +105,11 @@ assert.match(last(1).text, /المنطقة الحالية/);
 await msg(1, { location: { latitude: 26.44, longitude: 50.11 } });
 assert.match(last(1).text, /مركز المنطقة صار/);
 await msg(1, { text: '/zone 500' });
-await msg(206, { text: '/shop' }); await msg(206, { text: 'س' }); await msg(206, contact(206, '+966506666666'));
+verdicts.sign206 = goodSign('ص');
+await msg(206, { text: '/shop' }); await msg(206, { text: 'ص' }); await msg(206, contact(206, '+966506666666')); await msg(206, photo('sign206'));
 await msg(206, live(26.45, 50.12)); // ~1.5 km away
 assert.match(last(206).text, /برا منطقة/);
-await msg(206, { text: '/shop' }); await msg(206, { text: 'س' }); await msg(206, contact(206, '+966506666666'));
+await msg(206, { text: '/shop' }); await msg(206, { text: 'ص' }); await msg(206, contact(206, '+966506666666')); await msg(206, photo('sign206'));
 await msg(206, live(26.4401, 50.1101));
 assert.equal(status(206), 'active');
 // admin manual block / unblock
@@ -105,6 +122,54 @@ assert.match(last(206).text, /موقوف/);
 await msg(1, { text: '/unblock 206' });
 assert.equal(status(206), 'active');
 await msg(1, { text: '/block 206' });
+await msg(1, { text: '/zone 20000' });
+
+// sign photo checks
+const signFlow = async (id, name, phone, v) => { verdicts['sign' + id] = v; await msg(id, { text: '/shop' }); await msg(id, { text: name }); await msg(id, contact(id, phone)); await msg(id, photo('sign' + id)); };
+await signFlow(301, 'محل ج', '+966507000001', { ...goodSign('Bakery'), phone_or_electronics_shop: false });
+assert.match(last(301).text, /مو محل جوالات|ما تبين/); assert.equal(status(301), undefined);
+await signFlow(302, 'محل د', '+966507000002', { ...goodSign('X'), is_shop_sign: false });
+assert.match(last(302).text, /ما بانت لوحة/);
+await signFlow(303, 'محل هـ', '+966507000003', { ...goodSign('عالم آخر'), name_matches: false });
+assert.match(last(303).text, /ما يطابق اللوحة/);
+await signFlow(304, 'محل و', '+966507000004', 'down');
+assert.match(last(304).text, /ما قدرنا نفحص/);
+await msg(304, { text: 'كذا' });
+assert.match(last(304).text, /أرسل صورة لوحة/);
+
+// impersonation: someone registers "محل ب" again -> dispute, owner decides with 2 buttons
+await signFlow(305, 'محلّ  ب', '+966507000005', goodSign('محل ب'));
+await msg(305, live(26.43, 50.1));
+assert.equal(status(305), undefined, 'duplicate is not auto-accepted');
+assert.match(last(305).text, /مسجّل عندنا من حساب ثاني/);
+assert.match(last(1).text, /اعتراض/);
+assert.deepEqual(last(1).reply_markup.inline_keyboard[0].map((b) => b.callback_data), ['dk:305', 'dt:305']);
+await msg(305, { text: '/shop' });
+assert.match(last(305).text, /قيد المراجعة/);
+await cb(1, 'dk:305');
+assert.equal(status(305), undefined); assert.equal(status(102), 'active');
+assert.match(last(305).text, /يبقى مع المسجّل الحالي/);
+// /claim by the real owner -> transfer
+await msg(306, { text: '/claim' }); await msg(306, { text: 'محل ب' }); await msg(306, contact(306, '+966507000006'));
+verdicts.sign306 = goodSign('محل ب'); await msg(306, photo('sign306')); await msg(306, live(26.43, 50.1));
+await cb(1, 'dt:306');
+assert.equal(status(306), 'active'); assert.equal(status(102), 'blocked');
+assert.match(last(102).text, /تم إيقاف تسجيل/);
+await msg(1, { text: '/unblock 102' });
+assert.equal(status(102), 'active');
+await msg(1, { text: '/block 306' }); // keep the rest of the scenario at 2 shops
+
+// support + reply
+await msg(400, { text: '/support' });
+await msg(400, { text: 'محلي انسرق اسمه' });
+assert.match(last(1).text, /رسالة دعم/); assert.match(last(1).text, /\/reply 400/);
+await msg(1, { text: '/reply 400 بنشوفها' });
+assert.match(last(400).text, /رد من الإدارة/);
+for (let i = 0; i < 3; i++) await msg(400, { text: '/support مرة ' + i });
+assert.match(last(400).text, /رسائل كثيرة/);
+await msg(1, { text: '/log' });
+assert.match(last(1).text, /dispute_transfer/);
+
 // /help clears a half-finished signup
 await msg(207, { text: '/shop' }); await msg(207, { text: '/help' });
 assert.equal(sqlite.prepare('SELECT COUNT(*) c FROM state WHERE chat_id=207').get().c, 0);
@@ -117,6 +182,10 @@ assert.match(last(101).text, /طلب #1/);
 await cb(101, 'n:1');
 await cb(102, 'y:1');
 assert.match(last(102).text, /كم سعرها/);
+await msg(102, { text: 'ببلاش' });
+assert.match(last(102).text, /برقم واضح/);
+await msg(102, { text: '999999 ريال' });
+assert.match(last(102).text, /برقم واضح/);
 await msg(102, { text: '35 ريال' });
 const toCustomer = to(500).filter((c) => c.method === 'sendMessage').at(-1);
 assert.match(toCustomer.text, /لقيناها/);
@@ -134,6 +203,36 @@ assert.equal(photoToB.photo, 'big');
 assert.match(photoToB.caption, /محل زميل/);
 assert.ok(!to(101).some((c) => c.method === 'sendPhoto'), 'requester shop should not get its own request');
 
+// photo moderation (customer 600)
+const shopPhotos = () => calls.filter((c) => c.method === 'sendPhoto' && String(c.chat_id) !== '1').length;
+let before = shopPhotos();
+verdicts.selfie = { inappropriate: false, phone_related: false };
+await msg(600, photo('selfie'));
+assert.match(last(600).text, /ما يبان فيها قطعة/);
+verdicts.bad1 = { inappropriate: true, phone_related: false };
+await msg(600, photo('bad1'));
+assert.match(last(600).text, /إنذار 1/);
+assert.match(last(1).text, /غير لائقة/);
+verdicts.down1 = 'down';
+await msg(600, photo('down1'));
+assert.match(last(600).text, /ما قدرنا نفحص/);
+verdicts.bad2 = { inappropriate: true, phone_related: true };
+await msg(600, photo('bad2'));
+assert.match(last(600).text, /إيقاف حسابك/);
+assert.equal(status(600), 'blocked');
+assert.equal(shopPhotos(), before, 'no bad photo reached a shop');
+await msg(600, { text: 'شاحن' });
+assert.match(last(600).text, /موقوف/);
+// hide button: only deletes the message for that shop
+const hidden = to(102).find((c) => c.method === 'sendPhoto');
+assert.equal(hidden.reply_markup.inline_keyboard[1][0].callback_data, 'h:2');
+await cb(102, 'h:2');
+assert.ok(calls.some((c) => c.method === 'deleteMessage' && c.chat_id === 102));
+assert.equal(status(101), 'active', 'hiding never blocks anyone');
+// rate limit: cooldown
+await msg(700, { text: 'كفر ايفون' }); await msg(700, { text: 'كفر سامسونج' });
+assert.match(last(700).text, /انتظر شوي/);
+
 // follow-ups: make requests old, run cron
 sqlite.exec('UPDATE requests SET created_at = created_at - 10000');
 await runScheduled(env);
@@ -145,8 +244,8 @@ assert.ok(calls.some((c) => c.method === 'setWebhook' && c.url === 'https://w.ex
 
 // admin
 await msg(1, { text: '/stats' });
-assert.match(last(1).text, /الطلبات: 2/);
-assert.match(last(1).text, /لقيناها: 1 \(50%\)/);
+assert.match(last(1).text, /الطلبات: 3/);
+assert.match(last(1).text, /لقيناها: 1 \(33%\)/);
 await msg(1, { text: '/shops' });
 assert.match(last(1).text, /محل ب — 1 رد — 102 — \+966502222222/);
 await msg(1, { text: '/export' });

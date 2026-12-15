@@ -8,7 +8,10 @@ CREATE TABLE IF NOT EXISTS shops (
   status TEXT NOT NULL DEFAULT 'pending', -- active | blocked (pending = legacy, before auto-signup)
   created_at INTEGER NOT NULL,
   phone TEXT,          -- verified Saudi mobile, 9665XXXXXXXX (Telegram contact of the sender)
-  verified_at INTEGER  -- when the live location + phone checks passed
+  verified_at INTEGER, -- when the phone + sign photo + live location checks passed
+  sign_text TEXT,      -- shop name read from the storefront sign photo
+  sign_file_id TEXT,
+  sign_unique_id TEXT
 );
 -- One shop per phone number.
 CREATE UNIQUE INDEX IF NOT EXISTS shops_phone ON shops(phone) WHERE phone IS NOT NULL;
@@ -47,4 +50,13 @@ CREATE TABLE IF NOT EXISTS state (
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  actor TEXT,
+  action TEXT NOT NULL,
+  target TEXT,
+  detail TEXT
 );
