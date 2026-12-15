@@ -118,7 +118,10 @@ async function handleUpdate(env, update) {
     return send(env, chatId, 'وش الاسم الجديد للمحل؟ (بعدها بنطلب صورة اللوحة الجديدة)');
   }
   if (text === '/claim') { await clearState(env, chatId); return startShopSignup(env, msg, true); }
-  if (text.startsWith('/support') && !isAdmin(env, chatId)) {
+  if (text.startsWith('/support') && isAdmin(env, chatId)) {
+    return send(env, chatId, 'أنت المدير 👍 رسائل /support من الناس توصلك هنا، وترد عليها بـ /reply رقم_الحساب نص الرد.');
+  }
+  if (text.startsWith('/support')) {
     await clearState(env, chatId);
     const body = text.replace('/support', '').trim();
     if (body) return supportStep(env, { ...msg, text: body });
@@ -954,6 +957,17 @@ async function dailyJobs(env, force = false) {
     `محلات توقفت لعدم الرد: ${slept}، وتأخرت بتجديد التحقق: ${late.length}`);
 }
 
+const BOT_COMMANDS = [
+      { command: 'start', description: 'البداية' },
+      { command: 'shop', description: 'سجّل محلك' },
+      { command: 'help', description: 'المساعدة' },
+      { command: 'support', description: 'تواصل مع الإدارة' },
+      { command: 'claim', description: 'محلي مسجّل باسم غيري' },
+      { command: 'close', description: 'للمحل: وقف الطلبات مؤقتًا' },
+      { command: 'open', description: 'للمحل: رجّع الطلبات' },
+      { command: 'cancel', description: 'إلغاء' },
+];
+
 async function ensureWebhook(env) {
   if (!env.BOT_TOKEN || !env.PUBLIC_URL) return { ok: false, reason: 'BOT_TOKEN or PUBLIC_URL missing' };
   const want = `${env.PUBLIC_URL.replace(/\/$/, '')}/webhook`;
@@ -961,17 +975,18 @@ async function ensureWebhook(env) {
   if (info && info.ok && info.result.last_error_date && now() - info.result.last_error_date < 3600) {
     await alertAdmin(env, 'webhook', `تيليجرام ما قدر يوصل للبوت: ${info.result.last_error_message || ''}`);
   }
-  if (info && info.ok && info.result.url === want) return { ok: true, already: true };
+  if (info && info.ok && info.result.url === want) {
+    if (!(await env.DB.prepare("SELECT 1 FROM meta WHERE key = 'commands_v2'").first())) {
+      await tg(env, 'setMyCommands', { commands: BOT_COMMANDS });
+      await env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('commands_v2', '1')").run();
+    }
+    return { ok: true, already: true };
+  }
   const r = await tg(env, 'setWebhook', {
     url: want, secret_token: env.WEBHOOK_SECRET, allowed_updates: ['message', 'callback_query'], drop_pending_updates: true,
   });
   if (r && r.ok) {
-    await tg(env, 'setMyCommands', { commands: [
-      { command: 'start', description: 'البداية' },
-      { command: 'shop', description: 'سجّل محلك' },
-      { command: 'help', description: 'المساعدة' },
-      { command: 'cancel', description: 'إلغاء' },
-    ] });
+    await tg(env, 'setMyCommands', { commands: BOT_COMMANDS });
   }
   return r;
 }

@@ -339,6 +339,8 @@ assert.equal(sh(101).name, 'عالم الجوال');
 assert.match(last(1).text, /غيّر اسمه/);
 await msg(500, { text: '/rename' });
 assert.match(last(500).text, /للمحلات المسجّلة/);
+await msg(1, { text: '/support' });
+assert.match(last(1).text, /أنت المدير/);
 console.log('OPS TESTS PASSED');
 
 console.log('ALL TESTS PASSED,', calls.length, 'telegram calls');
