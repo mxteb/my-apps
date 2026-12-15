@@ -1,4 +1,4 @@
-// «وينه؟» — Telegram bot that sends a customer's "where can I find X?" request
+// «وين احصل للجوالات» — Telegram bot that sends a customer's "where can I find X?" request
 // to every registered shop, and sends the shops' answers back to the customer.
 // Runs on Cloudflare Workers + D1. See ../README.md.
 
@@ -60,7 +60,7 @@ const clearState = (env, chatId) => env.DB.prepare('DELETE FROM state WHERE chat
 
 // ---------------------------------------------------------------- texts
 const WELCOME =
-  'هلا فيك في «وينه؟» 👋\n\n' +
+  'هلا فيك في «وين احصل للجوالات» 👋\n\n' +
   'تدوّر قطعة جوال أو ساعة أو إكسسوار وما لقيتها؟\n' +
   'أرسل صورتها أو اكتب اسمها هنا، ونرسل طلبك لمحلات الجوالات المشتركة، واللي عنده يرد عليك بالسعر والموقع.\n\n' +
   'صاحب محل؟ أرسل /shop عشان تسجّل محلك وتوصلك طلبات العملاء.\n' +
@@ -654,7 +654,7 @@ async function recordOffer(env, shopId, reqId, available, price) {
   const link = mapsLink(shop);
   const contact = shop.username ? `\n💬 @${shop.username}` : '';
   await send(env, req.customer_id,
-    `✅ لقيناها! طلب #${reqId}\n🏪 ${shop.name}\n💰 ${price}${link ? '\n📍 ' + link : ''}${contact}\n\nقل لهم إنك جاي من «وينه؟»`);
+    `✅ لقيناها! طلب #${reqId}\n🏪 ${shop.name}\n💰 ${price}${link ? '\n📍 ' + link : ''}${contact}\n\nقل لهم إنك جاي من «وين احصل للجوالات»`);
   if (shop.lat != null && shop.lon != null) {
     await tg(env, 'sendLocation', { chat_id: req.customer_id, latitude: shop.lat, longitude: shop.lon });
   }
@@ -740,7 +740,7 @@ async function handleCallback(env, cq) {
     }
     await clearButtons();
     await answer('شكرًا');
-    return send(env, chatId, action === 'f1' ? 'الله يهنيك فيها 🎉 شكرًا لاستخدامك «وينه؟»' : 'نعتذر 🙏 بنحاول نكبّر الشبكة عشان نلقاها لك المرة الجاية.');
+    return send(env, chatId, action === 'f1' ? 'الله يهنيك فيها 🎉 شكرًا لاستخدامك «وين احصل للجوالات»' : 'نعتذر 🙏 بنحاول نكبّر الشبكة عشان نلقاها لك المرة الجاية.');
   }
 
   if ((action === 'ap' || action === 'rj') && isAdmin(env, chatId)) {
@@ -968,6 +968,16 @@ const BOT_COMMANDS = [
       { command: 'cancel', description: 'إلغاء' },
 ];
 
+const BOT_NAME = 'وين احصل للجوالات';
+
+// Sets the bot's display name once; retried on the next run if Telegram refuses (e.g. rate limit).
+async function ensureBotName(env) {
+  const key = 'bot_name_v1';
+  if (await env.DB.prepare('SELECT 1 FROM meta WHERE key = ?').bind(key).first()) return;
+  const r = await tg(env, 'setMyName', { name: BOT_NAME });
+  if (r && r.ok) await env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')").bind(key).run();
+}
+
 async function ensureWebhook(env) {
   if (!env.BOT_TOKEN || !env.PUBLIC_URL) return { ok: false, reason: 'BOT_TOKEN or PUBLIC_URL missing' };
   const want = `${env.PUBLIC_URL.replace(/\/$/, '')}/webhook`;
@@ -980,6 +990,7 @@ async function ensureWebhook(env) {
       await tg(env, 'setMyCommands', { commands: BOT_COMMANDS });
       await env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('commands_v2', '1')").run();
     }
+    await ensureBotName(env);
     return { ok: true, already: true };
   }
   const r = await tg(env, 'setWebhook', {
@@ -987,6 +998,7 @@ async function ensureWebhook(env) {
   });
   if (r && r.ok) {
     await tg(env, 'setMyCommands', { commands: BOT_COMMANDS });
+    await ensureBotName(env);
   }
   return r;
 }

@@ -246,6 +246,7 @@ assert.match(to(101).filter((c) => c.method === 'sendMessage').at(-1).text, /م�
 await cb(500, 'f1:1');
 assert.equal(sqlite.prepare('SELECT outcome FROM requests WHERE id=1').get().outcome, 'bought');
 assert.ok(calls.some((c) => c.method === 'setWebhook' && c.url === 'https://w.example/webhook'));
+assert.equal(calls.filter((c) => c.method === 'setMyName' && c.name === 'وين احصل للجوالات').length, 1);
 
 // admin
 await msg(1, { text: '/stats' });
@@ -362,5 +363,5 @@ assert.equal(r.status, 403);
 r = await worker.fetch(new Request('https://wainah-bot.x.workers.dev/webhook', { method: 'POST', body: JSON.stringify({ message: { chat: { id: 777, type: 'private' }, from: { id: 777 }, text: '/start' } }), headers: { 'X-Telegram-Bot-Api-Secret-Token': d.WEBHOOK_SECRET } }), { DB, BOT_TOKEN: 'abc' }, ctx);
 assert.equal(r.status, 200);
 await Promise.all(waits);
-assert.match(last(777).text, /وينه/);
+assert.match(last(777).text, /وين احصل للجوالات/);
 console.log('DEFAULTS TESTS PASSED');
