@@ -205,11 +205,14 @@ const REQUEST_PHOTO_PROMPT =
   'Reply ONLY with JSON: {"inappropriate":bool,"phone_related":bool}. ' +
   'inappropriate=true for nudity, sexual or suggestive content, gore, violence, weapons aimed at people, hate symbols, drugs, or obscene gestures/text. ' +
   'phone_related=true if it shows a phone, tablet, smartwatch, earphones, speaker, charger, cable, case, screen protector, spare part, ' +
-  'any electronics accessory, its box, or a screenshot of one.';
+  'any electronics accessory, its box, or a screenshot of one. ' +
+  'Ordinary objects (keyboards, devices, tools, products, streets, shops, rooms, text) are NOT inappropriate.';
 
 const signPrompt = (name) =>
   `A phone shop is registering. The owner typed the shop name: "${name.replace(/"/g, "'")}". This photo should be the shop's storefront sign. ` +
   'Reply ONLY with JSON: {"inappropriate":bool,"is_shop_sign":bool,"phone_or_electronics_shop":bool,"sign_text":string,"name_matches":bool}. ' +
+  'inappropriate=true ONLY for nudity, sexual or suggestive content, gore, violence, hate symbols, drugs, or obscene gestures/text; ' +
+  'ordinary objects (keyboards, devices, products, streets, rooms) are NOT inappropriate. ' +
   'is_shop_sign=true only for a real photo of a physical shop sign/storefront (not a screenshot, drawing, or a sign on a screen). ' +
   'phone_or_electronics_shop=true if the sign shows it sells or repairs phones, electronics, or accessories. ' +
   'sign_text = the main shop name written on the sign (keep the original language). ' +
@@ -444,7 +447,7 @@ async function shopSignStep(env, msg, data) {
   const v = await signCheck(env, msg, data.name);
   if (!v) return send(env, chatId, 'ما قدرنا نفحص الصورة الحين. أرسلها مرة ثانية بعد شوي.');
   const d = { ...data, sign_file_id: big.file_id, sign_unique_id: big.file_unique_id || null, sign_text: String(v.sign_text || '').slice(0, 120) };
-  if (v.inappropriate) return rejectSignup(env, msg, d, 'الصورة غير لائقة.', 'صورة لوحة غير لائقة');
+  if (v.inappropriate && (await confirmInappropriate(env, msg, VISION_MODEL))) return rejectSignup(env, msg, d, 'الصورة غير لائقة.', 'صورة لوحة غير لائقة');
   if (!v.is_shop_sign) return rejectSignup(env, msg, d, 'ما بانت لوحة محل في الصورة. صوّر لوحة المحل من برا وجرّب /shop مرة ثانية.', 'الصورة مو لوحة محل');
   if (!v.phone_or_electronics_shop) return rejectSignup(env, msg, d, 'اللوحة ما تبين إنه محل جوالات أو إلكترونيات.', `اللوحة مو محل جوالات («${d.sign_text}»)`);
   if (!v.name_matches) return rejectSignup(env, msg, d, `اسم المحل اللي كتبته ما يطابق اللوحة («${d.sign_text}»). اكتب الاسم زي ما هو على اللوحة وجرّب /shop.`, `الاسم ما يطابق اللوحة («${d.sign_text}»)`);
@@ -465,6 +468,13 @@ async function signCheck(env, msg, name) {
   await send(env, msg.chat.id, '⏳ لحظة، نفحص الصورة...');
   const f = pickPhoto(msg.photo);
   return (await visionCheck(env, f, signPrompt(name), SIGN_MODEL, 15000)) || (await visionCheck(env, f, signPrompt(name), VISION_MODEL, 9000));
+}
+
+// A strike or an "inappropriate" rejection needs a second model to agree (one model alone
+// sometimes flags ordinary photos).
+async function confirmInappropriate(env, msg, model) {
+  const v2 = await visionCheck(env, pickPhoto(msg.photo), REQUEST_PHOTO_PROMPT, model, model === SIGN_MODEL ? 15000 : 9000);
+  return !!(v2 && v2.inappropriate);
 }
 
 async function openDispute(env, msg, data) {
@@ -573,7 +583,7 @@ async function renameSignStep(env, msg, data) {
   if (!v) return send(env, chatId, 'ما قدرنا نفحص الصورة الحين. أرسلها مرة ثانية بعد شوي.');
   const signText = String(v.sign_text || '').slice(0, 120);
   const fail = async (why) => { await clearState(env, chatId); await audit(env, chatId, 'rename_rejected', chatId, `${data.name} | ${why}`); return send(env, chatId, `⛔ ${why} ما تغيّر الاسم.`); };
-  if (v.inappropriate || !v.is_shop_sign || !v.phone_or_electronics_shop) return fail('الصورة ما تبين لوحة محل جوالات.');
+  if ((v.inappropriate && (await confirmInappropriate(env, msg, VISION_MODEL))) || !v.is_shop_sign || !v.phone_or_electronics_shop) return fail('الصورة ما تبين لوحة محل جوالات.');
   if (!v.name_matches) return fail(`الاسم الجديد ما يطابق اللوحة («${signText}»).`);
   const others = (await env.DB.prepare("SELECT name, sign_text, sign_unique_id FROM shops WHERE status = 'active' AND chat_id != ?").bind(chatId).all()).results;
   const keys = [normName(data.name), normName(signText)].filter(Boolean);
@@ -686,7 +696,10 @@ async function createRequest(env, msg) {
   if (photo) {
     const v = await visionCheck(env, pickPhoto(msg.photo), REQUEST_PHOTO_PROMPT);
     if (!v) return send(env, chatId, 'ما قدرنا نفحص الصورة الحين 🙏 اكتب اسم القطعة بدالها، أو أرسل الصورة بعد شوي.');
-    if (v.inappropriate) return giveStrike(env, msg, 'صورة');
+    if (v.inappropriate) {
+      if (await confirmInappropriate(env, msg, SIGN_MODEL)) return giveStrike(env, msg, 'صورة');
+      return send(env, chatId, 'ما قدرنا نتأكد من الصورة 🤔 اكتب اسم القطعة بدالها، أو صوّرها بشكل أوضح.');
+    }
     if (!v.phone_related) return send(env, chatId, 'الصورة ما يبان فيها قطعة جوال أو إكسسوار 🤔 أرسل صورة القطعة نفسها، أو اكتب اسمها.');
   }
 

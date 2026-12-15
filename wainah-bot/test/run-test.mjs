@@ -41,6 +41,7 @@ const AI = { async run(model, input) {
   const url = input.messages[0].content[1].image_url.url;
   const id = Buffer.from(url.split(',')[1], 'base64').toString();
   if (verdicts[id] === 'down') throw new Error('AI down');
+  if (typeof verdicts[id] === 'function') return { response: JSON.stringify(verdicts[id](model)) };
   return { response: '```json\n' + JSON.stringify(verdicts[id] || { inappropriate: false, phone_related: true }) + '\n```' };
 } };
 const env = { DB, AI, BOT_TOKEN: 'x', ADMIN_ID: '1', WEBHOOK_SECRET: 's', PUBLIC_URL: 'https://w.example' };
@@ -377,6 +378,12 @@ assert.equal(to(950).filter((c) => /تحديث مهم/.test(c.text || '')).lengt
 await msg(903, { text: 'كفر ايفون 15' });
 assert.equal(to(950).filter((c) => /طلب #/.test(c.text || c.caption || '')).length, 0);
 await msg(950, { text: '/shop' }); assert.match(last(950).text, /وش اسم المحل/);
+// one model flagging an ordinary photo is not enough for a strike
+verdicts.fp = (m) => ({ inappropriate: /mistral/.test(m), phone_related: false });
+sqlite.exec("DELETE FROM meta WHERE key LIKE 'last_req:%'");
+await msg(905, photo('fp'));
+assert.equal(sqlite.prepare("SELECT COUNT(*) c FROM meta WHERE key='strike:905'").get().c, 0);
+assert.match(last(905).text, /ما قدرنا نتأكد/);
 // the admin can test limits without getting strikes
 await msg(1, { text: 'شتيمة' }); await msg(1, { text: 'شتيمة' });
 assert.match(last(1).text, /أنت المدير/);
