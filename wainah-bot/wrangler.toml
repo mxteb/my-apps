@@ -1,0 +1,20 @@
+name = "wainah-bot"
+main = "src/worker.js"
+compatibility_date = "2025-12-01"
+
+[vars]
+ADMIN_ID = "810323055"
+# PUBLIC_URL defaults to the worker URL (https://wainah-bot.mutebness.workers.dev)
+
+[[d1_databases]]
+binding = "DB"
+database_name = "wainah-db"
+database_id = "a2f53662-d43c-44d3-a202-5f9394f6c075"
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+# Secrets (never commit): BOT_TOKEN, WEBHOOK_SECRET
+
+[ai]
+binding = "AI"
