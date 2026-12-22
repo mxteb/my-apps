@@ -14,6 +14,13 @@ const REVERIFY_MAX_MOVE_M = 150;
 // asleep: 0 = normal, 1 = paused for not answering, 2 = paused until location re-verified
 const RECEIVING = "status = 'active' AND phone IS NOT NULL AND COALESCE(asleep, 0) = 0 AND (paused_until IS NULL OR paused_until < ?)";
 const STATE_TTL_SEC = 60 * 60;
+const REMIND_AFTER_SEC = 15 * 60;        // nobody has the item yet: remind the shops, tell the customer
+const CLARIFY_WAIT_SEC = 10 * 60;        // customer ignored our question: send the request as written
+const NO_ANSWER_CLOSE_SEC = 105 * 60;    // after the reminder, close the request if still nothing
+const HOLD_SEC = 60 * 60;
+const MAX_HOLDS_PER_DAY = 5;
+const QUIET_FROM_HOUR = 0, QUIET_TO_HOUR = 9; // Riyadh time: no reminders while shops are closed
+const MAX_REMINDERS_PER_RUN = 30;        // the free plan allows 50 outgoing calls per run
 
 const now = () => Math.floor(Date.now() / 1000);
 
@@ -47,6 +54,8 @@ function isAdmin(env, chatId) {
 const getShop = (env, id) => env.DB.prepare('SELECT * FROM shops WHERE chat_id = ?').bind(id).first();
 const getRequest = (env, id) => env.DB.prepare('SELECT * FROM requests WHERE id = ?').bind(id).first();
 
+const getOffer = (env, id) => env.DB.prepare('SELECT * FROM offers WHERE id = ?').bind(id).first();
+
 async function getState(env, chatId) {
   const s = await env.DB.prepare('SELECT * FROM state WHERE chat_id = ?').bind(chatId).first();
   if (!s) return null;
@@ -56,6 +65,9 @@ async function getState(env, chatId) {
 const setState = (env, chatId, kind, data = {}) =>
   env.DB.prepare('INSERT OR REPLACE INTO state (chat_id, kind, data, updated_at) VALUES (?, ?, ?, ?)')
     .bind(chatId, kind, JSON.stringify(data), now()).run();
+// Removes the state only if it is still the same one; false if a double tap or the cron took it first.
+const takeState = async (env, chatId, kind, nonce) =>
+  (await env.DB.prepare("DELETE FROM state WHERE chat_id = ? AND kind = ? AND json_extract(data, '$.nonce') = ?").bind(chatId, kind, nonce).run()).meta.changes > 0;
 const clearState = (env, chatId) => env.DB.prepare('DELETE FROM state WHERE chat_id = ?').bind(chatId).run();
 
 // ---------------------------------------------------------------- texts
@@ -72,7 +84,8 @@ const LEGACY_NOTICE =
 
 const SHOP_HELP =
   'أنت مسجّل كمحل ✅\n' +
-  '• لما يوصلك طلب، اضغط «✅ عندي» واكتب السعر، أو «❌ ما عندي».\n' +
+  '• لما يوصلك طلب، اضغط «✅ عندي» واكتب السعر، ثم اختر الحالة والضمان بضغطة. أو اضغط «❌ ما عندي».\n' +
+  '• لو العميل حجز القطعة، يوصلك تنبيه وتأكده بضغطة.\n' +
   '• وإذا جاك زبون يدوّر شي ما عندك: أرسل صورته أو اسمه هنا، ونسأل باقي المحلات عنك.\n' +
   '• مسكّر؟ /close يوقف الطلبات، و/open يرجّعها.\n' +
   '• تغيير اسم المحل: /rename (مع صورة اللوحة الجديدة).\n' +
@@ -81,9 +94,11 @@ const SHOP_HELP =
 const ADMIN_HELP =
   'أوامر المدير:\n' +
   '/stats — الأرقام\n' +
+  '/week — أرقام آخر 7 أيام (توصلك تلقائي كل أحد)\n' +
+  '/invite — رسالة جاهزة ترسلها للمحلات\n' +
   '/shops — قائمة المحلات\n' +
   '/block رقم — حظر محل أو مستخدم، و/unblock رقم لفك الحظر\n' +
-  '/zone — منطقة قبول المحلات (أرسل موقعك بعدها)\n' +
+  '/zone — المناطق اللي نقبل محلاتها (إضافة، حذف، حجم)\n' +
   'رسائل الدعم: اضغط «رد» على الرسالة واكتب ردك (أو /reply نص للرد على آخر رسالة)\n' +
   '/log — آخر الأحداث (تسجيل، حظر، اعتراضات)\n' +
   '/export — ملف CSV بكل الطلبات\n' +
@@ -161,6 +176,9 @@ async function handleUpdate(env, update) {
   const state = await getState(env, chatId);
   if (state) {
     if (state.kind === 'shop_name') return shopNameStep(env, msg, state.data);
+    if (state.kind === 'demo') return demoStep(env, msg, state.data);
+    if (state.kind === 'clarify') return clarifyStep(env, msg, state.data);
+    if (state.kind === 'near') return nearStep(env, msg, state.data);
     if (state.kind === 'shop_sign') return shopSignStep(env, msg, state.data);
     if (state.kind === 'support') return supportStep(env, msg, state.data);
     if (state.kind === 'admin_reply' && isAdmin(env, chatId)) {
@@ -172,7 +190,7 @@ async function handleUpdate(env, update) {
     if (state.kind === 'rename_sign') return renameSignStep(env, msg, state.data);
     if (state.kind === 'shop_phone') return shopPhoneStep(env, msg, state.data);
     if (state.kind === 'shop_loc') return shopLocStep(env, msg, state.data);
-    if (state.kind === 'zone') return zoneStep(env, msg);
+    if (state.kind.startsWith('zone_') && isAdmin(env, chatId)) return zoneStep(env, msg, state);
     if (state.kind === 'price') return priceStep(env, msg, state.data);
   }
 
@@ -202,11 +220,13 @@ const MAX_IMAGE_STRIKES = 2;
 
 const REQUEST_PHOTO_PROMPT =
   'A customer sent this photo to a bot that asks phone shops whether they have an item. ' +
-  'Reply ONLY with JSON: {"inappropriate":bool,"phone_related":bool}. ' +
+  'Reply ONLY with JSON: {"inappropriate":bool,"phone_related":bool,"item":string,"needs_model":bool}. ' +
   'inappropriate=true for nudity, sexual or suggestive content, gore, violence, weapons aimed at people, hate symbols, drugs, or obscene gestures/text. ' +
   'phone_related=true if it shows a phone, tablet, smartwatch, earphones, speaker, charger, cable, case, screen protector, spare part, ' +
   'any electronics accessory, its box, or a screenshot of one. ' +
-  'Ordinary objects (keyboards, devices, tools, products, streets, shops, rooms, text) are NOT inappropriate.';
+  'Ordinary objects (keyboards, devices, tools, products, streets, shops, rooms, text) are NOT inappropriate. ' +
+  'item = short Arabic name of the item, e.g. "شاشة جوال"; include a brand or model only if it is clearly readable, never guess it. ' +
+  'needs_model=true if it is a spare part, case or screen protector and the device model is not readable in the photo.';
 
 const signPrompt = (name) =>
   `A phone shop is registering. The owner typed the shop name: "${name.replace(/"/g, "'")}". This photo should be the shop's storefront sign. ` +
@@ -260,9 +280,15 @@ async function visionRun(env, fileId, prompt, model) {
       max_tokens: model === SIGN_MODEL ? 500 : 200, temperature: 0,
     });
     const raw = String(out?.response ?? out?.choices?.[0]?.message?.content ?? '');
-    const m = raw.match(/\{[\s\S]*\}/);
-    return m ? JSON.parse(m[0]) : null;
+    return parseVerdict(raw);
   }
+}
+
+// Models sometimes drop the closing quote of a key ("options:[]).
+function parseVerdict(raw) {
+  const m = String(raw || '').match(/\{[\s\S]*\}/);
+  if (!m) return null;
+  try { return JSON.parse(m[0]); } catch (_) { return JSON.parse(m[0].replace(/"(\w+):\s*(?=[[{"\d]|true|false)/g, '"$1":')); }
 }
 
 async function counter(env, key) {
@@ -298,12 +324,37 @@ async function textCheck(env, text) {
   if (!env.AI) return null;
   try {
     const out = await withTimeout(env.AI.run(VISION_MODEL, { messages: [{ role: 'user', content: TEXT_PROMPT + JSON.stringify(text) }], max_tokens: 60, temperature: 0 }), 8000);
-    const m = String(out?.response ?? out?.choices?.[0]?.message?.content ?? '').match(/\{[\s\S]*\}/);
-    return m ? JSON.parse(m[0]) : null;
+    return parseVerdict(out?.response ?? out?.choices?.[0]?.message?.content);
   } catch (e) {
     await alertAdmin(env, 'ai_text', 'فحص النصوص بالذكاء الاصطناعي ما يشتغل الحين (النصوص تمشي بدون فحص لين يرجع).');
     return null;
   }
+}
+
+const ITEM_MODEL = '@cf/google/gemma-4-26b-a4b-it'; // understands Saudi item names better than the fast model
+const ITEM_PROMPT = `You read messages sent to a bot that asks phone shops in Saudi Arabia whether they have an item. The message is Arabic (Saudi dialect) or English.
+Reply ONLY with valid JSON: {"inappropriate":bool,"is_item_request":bool,"item":string,"question":string,"options":[string]}
+inappropriate=true for profanity, insults, sexual content, threats, hate, or harassment. Normal product names and harmless slang are fine.
+is_item_request=true if it names or describes a product, part, accessory, device, or repair the person wants (even one word). false for greetings, small talk, questions about the bot or its staff, complaints, or account requests.
+item = short clean Arabic name of the wanted thing, with the device model if given, e.g. "شاشة آيفون 13 برو". Never add a model or detail that was not written.
+question = at most ONE short question in Saudi dialect, only when the item must fit a device and the exact device is unknown. Two cases:
+(a) no device model at all for a part, case, screen protector or watch strap: ask which device, with options [].
+(b) the model has variants of different size (iPhone 13: normal, mini, Pro, Pro Max; S24: normal, Plus, Ultra): ask which one, and list the 2 to 4 variants in options.
+In every other situation question is "" and options is []. Never ask about type, material, color, price, or original/copy. Chargers, cables, power banks and earphones never need a question.
+Message: `;
+
+// Reads the request: is it an item, what item, and is one question needed? Falls back to the basic check.
+async function understandRequest(env, text) {
+  if (!env.AI) return null;
+  try {
+    const out = await withTimeout(env.AI.run(ITEM_MODEL, {
+      messages: [{ role: 'user', content: ITEM_PROMPT + JSON.stringify(text) }], max_tokens: 250, temperature: 0,
+      chat_template_kwargs: { enable_thinking: false },
+    }), 7000);
+    const v = parseVerdict(out?.response ?? out?.choices?.[0]?.message?.content);
+    if (v) return v;
+  } catch (e) { console.log('item model error', e && e.message); }
+  return textCheck(env, text);
 }
 
 // AI-detected offensive photo/text: warning, and after MAX_IMAGE_STRIKES the account is blocked.
@@ -353,8 +404,8 @@ function normName(t) {
 // through Telegram's contact button and (2) it shares a LIVE location from inside the
 // shops-street zone. Everything else is rejected automatically. The admin only gets a report.
 
-// Default zone: Dammam (wide). Tighten it with /zone (admin) or ZONE_LAT/ZONE_LON/ZONE_RADIUS_M vars.
-const DEFAULT_ZONE = { lat: 26.4207, lon: 50.0888, radius: 20000 };
+// Used only while the admin has added no zones with /zone. ZONE_LAT/ZONE_LON/ZONE_RADIUS_M vars override it.
+const DEFAULT_ZONE = { name: 'الدمام كلها', lat: 26.4207, lon: 50.0888, radius: 20000 };
 const MAX_SIGNUP_FAILS_PER_DAY = 5;
 
 function distanceM(lat1, lon1, lat2, lon2) {
@@ -364,16 +415,25 @@ function distanceM(lat1, lon1, lat2, lon2) {
   return Math.round(2 * R * Math.asin(Math.sqrt(a)));
 }
 
-async function getZone(env) {
-  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'zone'").first();
-  if (row) { try { const z = JSON.parse(row.value); if (z && z.lat != null) return z; } catch (_) { /* ignore */ } }
-  return {
-    lat: env.ZONE_LAT != null ? Number(env.ZONE_LAT) : DEFAULT_ZONE.lat,
-    lon: env.ZONE_LON != null ? Number(env.ZONE_LON) : DEFAULT_ZONE.lon,
-    radius: env.ZONE_RADIUS_M != null ? Number(env.ZONE_RADIUS_M) : DEFAULT_ZONE.radius,
-  };
+// Zones where shops can register: [{ id, name, lat, lon, radius }]. Being inside any one is enough.
+async function getZones(env) {
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'zones'").first();
+  if (row) { try { const z = JSON.parse(row.value); if (Array.isArray(z) && z.length) return z; } catch (_) { /* ignore */ } }
+  return [{
+    ...DEFAULT_ZONE, id: 0,
+    ...(env.ZONE_LAT != null && { name: 'الافتراضية', lat: Number(env.ZONE_LAT) }),
+    ...(env.ZONE_LON != null && { lon: Number(env.ZONE_LON) }),
+    ...(env.ZONE_RADIUS_M != null && { radius: Number(env.ZONE_RADIUS_M) }),
+  }];
 }
-const setZone = (env, z) => env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('zone', ?)").bind(JSON.stringify(z)).run();
+const saveZones = (env, zones) => setMeta(env, 'zones', JSON.stringify(zones.filter((z) => z.id)));
+
+// The zone this point is in (or the closest one), and the distance to its center.
+async function findZone(env, lat, lon) {
+  const all = (await getZones(env)).map((zone) => ({ zone, dist: distanceM(lat, lon, zone.lat, zone.lon) }));
+  all.sort((a, b) => (a.dist - a.zone.radius) - (b.dist - b.zone.radius));
+  return { ...all[0], inside: all[0].dist <= all[0].zone.radius };
+}
 
 // Saudi mobile in international form: 9665XXXXXXXX
 function normalizeSaPhone(raw) {
@@ -420,8 +480,29 @@ async function shopNameStep(env, msg, prev = {}) {
   const chatId = msg.chat.id;
   const name = (msg.text || '').trim();
   if (!name || name.length > 80 || name.startsWith('/')) return send(env, chatId, 'اكتب اسم المحل نص قصير لو سمحت.');
-  await setState(env, chatId, 'shop_phone', { ...prev, name });
-  return send(env, chatId, 'تمام. الحين اضغط «📱 أرسل رقمي» تحت عشان نتأكد من رقم المحل (لازم رقم سعودي).', PHONE_KB);
+  const data = { ...prev, name };
+  if (data.claim || (await counter(env, `demo_done:${chatId}`))) return askPhone(env, chatId, data);
+  await setState(env, chatId, 'demo', data);
+  return send(env, chatId, `🧪 تجربة (طلب وهمي عشان تشوف كيف يشتغل)\n\n🔎 ${DEMO_ITEM}\n\nعندك؟`,
+    kb([[{ text: '✅ عندي', callback_data: 'dy:0' }, { text: '❌ ما عندي', callback_data: 'dn:0' }], [{ text: 'تخطّي التجربة', callback_data: 'ds:0' }]]));
+}
+
+const DEMO_ITEM = 'شاحن آيفون 20 واط';
+
+// Practice request before the verification steps. Nothing here reaches a customer.
+async function demoStep(env, msg, data) {
+  const chatId = msg.chat.id;
+  if (!data.asked) return send(env, chatId, 'اضغط «✅ عندي» أو «❌ ما عندي» على الطلب التجريبي فوق 👆');
+  const price = parsePrice(msg.text);
+  if (!price) return send(env, chatId, 'اكتب السعر برقم، مثل: 35 ريال');
+  await send(env, chatId, `👌 كذا يوصل ردّك للعميل:\n\n✅ لقيناها! (تجربة)\n1. 🏪 ${data.name}\n💰 ${price} ريال\n📍 موقع محلك\n\nوالعميل يقدر يحجزها ويجيك.`);
+  return askPhone(env, chatId, data);
+}
+
+async function askPhone(env, chatId, { asked, ...data }) {
+  await setMeta(env, `demo_done:${chatId}`, 1);
+  await setState(env, chatId, 'shop_phone', data);
+  return send(env, chatId, 'باقي 3 خطوات سريعة عشان توصلك الطلبات الحقيقية: رقمك، صورة اللوحة، وموقع المحل.\n\nالحين اضغط «📱 أرسل رقمي» تحت عشان نتأكد من رقم المحل (لازم رقم سعودي).', PHONE_KB);
 }
 
 async function shopPhoneStep(env, msg, data) {
@@ -448,9 +529,29 @@ async function shopSignStep(env, msg, data) {
   if (!v) return send(env, chatId, 'ما قدرنا نفحص الصورة الحين. أرسلها مرة ثانية بعد شوي.');
   const d = { ...data, sign_file_id: big.file_id, sign_unique_id: big.file_unique_id || null, sign_text: String(v.sign_text || '').slice(0, 120) };
   if (v.inappropriate && (await confirmInappropriate(env, msg, VISION_MODEL))) return rejectSignup(env, msg, d, 'الصورة غير لائقة.', 'صورة لوحة غير لائقة');
-  if (!v.is_shop_sign) return rejectSignup(env, msg, d, 'ما بانت لوحة محل في الصورة. صوّر لوحة المحل من برا وجرّب /shop مرة ثانية.', 'الصورة مو لوحة محل');
-  if (!v.phone_or_electronics_shop) return rejectSignup(env, msg, d, 'اللوحة ما تبين إنه محل جوالات أو إلكترونيات.', `اللوحة مو محل جوالات («${d.sign_text}»)`);
-  if (!v.name_matches) return rejectSignup(env, msg, d, `اسم المحل اللي كتبته ما يطابق اللوحة («${d.sign_text}»). اكتب الاسم زي ما هو على اللوحة وجرّب /shop.`, `الاسم ما يطابق اللوحة («${d.sign_text}»)`);
+  if (!v.is_shop_sign) return retrySign(env, msg, d, 'ما بانت لوحة محل في الصورة. صوّر لوحة المحل من برا.', 'الصورة مو لوحة محل');
+  if (!v.phone_or_electronics_shop) return retrySign(env, msg, d, 'اللوحة ما تبين إنه محل جوالات أو إلكترونيات.', `اللوحة مو محل جوالات («${d.sign_text}»)`);
+  if (!v.name_matches) return retrySign(env, msg, d, `اسم المحل اللي كتبته ما يطابق اللوحة («${d.sign_text}»).`, `الاسم ما يطابق اللوحة («${d.sign_text}»)`, d.sign_text.trim().length > 1);
+  return signAccepted(env, chatId, d);
+}
+
+// A failed sign photo counts as a failed attempt, but the shop retries from the same step
+// instead of starting over (until the daily limit).
+async function retrySign(env, msg, d, userText, reason, canUseSignName = false) {
+  const chatId = msg.chat.id;
+  if ((await signupFails(env, chatId)).n + 1 >= MAX_SIGNUP_FAILS_PER_DAY) return rejectSignup(env, msg, d, userText, reason);
+  await audit(env, chatId, 'signup_rejected', chatId, `${d.name || ''} | ${reason}`);
+  await addSignupFail(env, chatId);
+  const nonce = crypto.randomUUID().slice(0, 8);
+  await setState(env, chatId, 'shop_sign', canUseSignName ? { ...d, nonce } : { claim: d.claim, name: d.name, phone: d.phone });
+  if (canUseSignName) {
+    return send(env, chatId, `⛔ ${userText} تبي نسجّله بالاسم اللي على اللوحة؟ أو أرسل صورة ثانية.`,
+      kb([[{ text: `✅ سجّله «${d.sign_text.slice(0, 40)}»`, callback_data: `un:0:${nonce}` }]]));
+  }
+  return send(env, chatId, `⛔ ${userText} أرسل صورة ثانية الحين، أو /cancel للإلغاء.`);
+}
+
+async function signAccepted(env, chatId, { nonce, ...d }) {
 
   // Same shop already registered by another account? -> dispute (owner decides), not auto-accept.
   const shops = (await env.DB.prepare("SELECT chat_id, name, sign_text, sign_unique_id FROM shops WHERE status = 'active' AND chat_id != ?").bind(chatId).all()).results;
@@ -509,12 +610,11 @@ async function shopLocStep(env, msg, data) {
     return send(env, chatId, 'هذا موقع ثابت. نحتاج «الموقع المباشر» عشان نتأكد إنك في المحل.\n\n' + LIVE_LOC_HOWTO);
   }
   const { latitude: lat, longitude: lon } = msg.location;
-  const zone = await getZone(env);
-  const dist = distanceM(lat, lon, zone.lat, zone.lon);
-  if (dist > zone.radius) {
+  const { zone, dist, inside } = await findZone(env, lat, lon);
+  if (!inside) {
     return rejectSignup(env, msg, { ...data, lat, lon, dist },
       'موقعك برا منطقة المحلات المشتركة حاليًا، فما نقدر نسجّل المحل. لو أنت داخل المحل وصار خطأ، أرسل /shop وأنت داخله.',
-      `الموقع برا المنطقة (${(dist / 1000).toFixed(1)} كم)`);
+      `الموقع برا المنطقة (${(dist / 1000).toFixed(1)} كم عن «${zone.name}»)`);
   }
 
   if (data.dupOf) return openDispute(env, msg, { ...data, lat, lon });
@@ -524,7 +624,7 @@ async function shopLocStep(env, msg, data) {
   await send(env, chatId, `تم تفعيل محلك «${data.name}» 🎉 (تقدر توقف مشاركة الموقع الحين)\n\n${SHOP_HELP}`, removeKb);
   return send(env, env.ADMIN_ID,
     `🏪 محل جديد تفعّل تلقائيًا ✅\n${data.name}${username ? ' (@' + username + ')' : ''}\n📱 +${data.phone}\n` +
-    `🪧 اللوحة: ${data.sign_text || '—'}\n📍 ${mapsLink({ lat, lon })} (${dist} م من مركز المنطقة)\nللحظر: /block ${chatId}`);
+    `🪧 اللوحة: ${data.sign_text || '—'}\n📍 ${mapsLink({ lat, lon })} (${dist} م من وسط «${zone.name}»)\nللحظر: /block ${chatId}`);
 }
 
 async function rejectSignup(env, msg, data, userText, reason) {
@@ -555,9 +655,9 @@ async function reverifyStep(env, msg, me) {
     return send(env, chatId, 'لازم «الموقع المباشر» من جوالك، مو موقع ثابت أو محوّل. ' + REVERIFY_HOWTO);
   }
   const { latitude: lat, longitude: lon } = msg.location;
-  const zone = await getZone(env);
+  // Compared with the shop's own spot, so removing a zone later doesn't break shops already in it.
   const moved = me.lat != null ? distanceM(lat, lon, me.lat, me.lon) : 0;
-  if (distanceM(lat, lon, zone.lat, zone.lon) > zone.radius || moved > REVERIFY_MAX_MOVE_M) {
+  if (moved > REVERIFY_MAX_MOVE_M || (me.lat == null && !(await findZone(env, lat, lon)).inside)) {
     await audit(env, chatId, 'reverify_failed', chatId, `moved ${moved} m`);
     return send(env, chatId, `ما تطابق الموقع مع موقع محلك المسجّل (الفرق ${moved} م). أرسله وأنت داخل المحل. لو انتقل المحل لمكان ثاني: /support`);
   }
@@ -649,7 +749,7 @@ async function deleteAccount(env, chatId, who) {
   await db.prepare('DELETE FROM offers WHERE shop_id = ? OR request_id IN (SELECT id FROM requests WHERE customer_id = ?)').bind(chatId, chatId).run();
   await db.prepare('DELETE FROM requests WHERE customer_id = ?').bind(chatId).run();
   await db.prepare('DELETE FROM state WHERE chat_id = ?').bind(chatId).run();
-  for (const k of ['last_req', 'signup_fail', 'claim']) await db.prepare('DELETE FROM meta WHERE key = ?').bind(`${k}:${chatId}`).run();
+  for (const k of ['last_req', 'signup_fail', 'claim', 'demo_done']) await db.prepare('DELETE FROM meta WHERE key = ?').bind(`${k}:${chatId}`).run();
   await db.prepare('DELETE FROM meta WHERE key LIKE ?').bind(`support:${chatId}:%`).run();
   if (shop && shop.status === 'blocked') {
     // A blocked account keeps only the block itself, so deleting can't be used to get around it.
@@ -684,12 +784,18 @@ async function createRequest(env, msg) {
     if (today >= MAX_REQUESTS_PER_DAY) return send(env, chatId, `وصلت الحد اليومي (${MAX_REQUESTS_PER_DAY} طلبات). جرّب بكرة إن شاء الله.`);
   }
 
-  // Text: no phone numbers/links/handles; AI checks for offensive content.
+  // Text: no phone numbers/links/handles; AI checks for offensive content and reads the item.
+  let item = '', question = '', options = [];
   if (text) {
     if (hasContactOrLink(text)) return send(env, chatId, 'اكتب اسم القطعة بس، بدون أرقام جوال أو روابط أو معرّفات 🙏');
-    const t = await textCheck(env, text);
+    const t = await understandRequest(env, text);
     if (t && t.inappropriate) return giveStrike(env, msg, 'نص');
     if (!photo && t && t.is_item_request === false) return send(env, chatId, NOT_ITEM_REPLY);
+    if (t && t.is_item_request) {
+      item = cleanLine(t.item, 80);
+      question = cleanLine(t.question, 120);
+      options = question && Array.isArray(t.options) ? t.options.map((o) => cleanLine(o, 30)).filter(Boolean).slice(0, 4) : [];
+    }
   }
 
   // Every photo is checked by AI before it reaches any shop.
@@ -701,45 +807,89 @@ async function createRequest(env, msg) {
       return send(env, chatId, 'ما قدرنا نتأكد من الصورة 🤔 اكتب اسم القطعة بدالها، أو صوّرها بشكل أوضح.');
     }
     if (!v.phone_related) return send(env, chatId, 'الصورة ما يبان فيها قطعة جوال أو إكسسوار 🤔 أرسل صورة القطعة نفسها، أو اكتب اسمها.');
+    if (!item) item = cleanLine(v.item, 80);
+    if (!text && v.needs_model) question = 'هذي لأي جهاز؟ اكتب الموديل، مثل: آيفون 13 برو';
   }
 
-  const requester = await getShop(env, chatId);
-  const fromShop = requester && requester.status === 'active' ? 1 : 0;
   const name = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || null;
+  const draft = { chatId, name, text, photo, item };
+  if (!question) return submitRequest(env, draft);
 
-  await env.DB.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').bind(`last_req:${chatId}`, String(now())).run();
-  const res = await env.DB.prepare('INSERT INTO requests (customer_id, customer_name, from_shop, text, photo_file_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .bind(chatId, name, fromShop, text || null, photo, now()).run();
+  // One question at most. Ignored for CLARIFY_WAIT_SEC -> the cron sends the request as written.
+  const nonce = crypto.randomUUID().slice(0, 8);
+  await setState(env, chatId, 'clarify', { ...draft, options, nonce });
+  const rows = options.map((o, i) => [{ text: o, callback_data: `ca:${i}:${nonce}` }]);
+  rows.push([{ text: 'ما أدري، أرسله كذا', callback_data: `ca:99:${nonce}` }]);
+  return send(env, chatId, `سؤال واحد عشان يوصلك رد أدق 👇\n${question}`, kb(rows));
+}
+
+const cleanLine = (t, max) => String(t || '').replace(/\s+/g, ' ').trim().slice(0, max);
+
+async function clarifyStep(env, msg, data) {
+  const chatId = msg.chat.id;
+  if (msg.photo) { await clearState(env, chatId); return createRequest(env, msg); }
+  const answer = cleanLine(msg.text, 100);
+  if (!answer || answer.startsWith('/')) return send(env, chatId, 'اكتب الجواب أو اضغط «أرسله كذا». وللإلغاء: /cancel');
+  if (hasContactOrLink(answer)) return send(env, chatId, 'اكتب الموديل بس، بدون أرقام جوال أو روابط 🙏');
+  const t = await textCheck(env, answer);
+  if (t && t.inappropriate) { await clearState(env, chatId); return giveStrike(env, msg, 'نص'); }
+  if (!(await takeState(env, chatId, 'clarify', data.nonce))) return;
+  return submitRequest(env, data, answer);
+}
+
+// Sends one request (or its reminder) to one shop.
+async function sendRequestToShop(env, shopId, req, reminder = false) {
+  const guess = !req.text && req.item ? `\nيبان إنها: ${req.item}` : '';
+  const caption = `${reminder ? '⏰ تذكير، للحين ما لقى العميل\n' : ''}🔎 طلب #${req.id}${req.from_shop ? ' (من محل زميل)' : ''}\n${req.text || '(القطعة في الصورة)'}${guess}\n\nعندك؟`;
+  const rows = [[{ text: '✅ عندي', callback_data: `y:${req.id}` }, { text: '❌ ما عندي', callback_data: `n:${req.id}` }]];
+  if (req.photo_file_id) rows.push([{ text: '🚩 إخفاء الصورة', callback_data: `h:${req.id}` }]);
+  const r = req.photo_file_id
+    ? await tg(env, 'sendPhoto', { chat_id: shopId, photo: req.photo_file_id, caption, ...kb(rows) })
+    : await send(env, shopId, caption, kb(rows));
+  return !!(r && r.ok);
+}
+
+async function submitRequest(env, { chatId, name, text, photo, item }, answer = '') {
+  const requester = await getShop(env, chatId);
+  if (requester && requester.status === 'blocked') return;
+  const fromShop = requester && requester.status === 'active' ? 1 : 0;
+  const fullText = answer ? (text ? `${text} (${answer})` : answer) : text;
+  const fullItem = item && answer ? `${item} (${answer})` : item;
+
+  await setMeta(env, `last_req:${chatId}`, now());
+  const res = await env.DB.prepare('INSERT INTO requests (customer_id, customer_name, from_shop, text, photo_file_id, item, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .bind(chatId, name, fromShop, fullText || null, photo, fullItem || null, now()).run();
   const reqId = res.meta.last_row_id;
+  const req = await getRequest(env, reqId);
 
   const shops = (await env.DB.prepare(`SELECT chat_id FROM shops WHERE ${RECEIVING} AND chat_id != ?`).bind(now(), chatId).all()).results;
-  const caption = `🔎 طلب #${reqId}${fromShop ? ' (من محل زميل)' : ''}\n${text || '(القطعة في الصورة)'}\n\nعندك؟`;
-  const rows = [[{ text: '✅ عندي', callback_data: `y:${reqId}` }, { text: '❌ ما عندي', callback_data: `n:${reqId}` }]];
-  if (photo) rows.push([{ text: '🚩 إخفاء الصورة', callback_data: `h:${reqId}` }]);
-  const buttons = kb(rows);
-
   let sent = 0;
-  for (const s of shops) {
-    const r = photo
-      ? await tg(env, 'sendPhoto', { chat_id: s.chat_id, photo, caption, ...buttons })
-      : await send(env, s.chat_id, caption, buttons);
-    if (r && r.ok) sent++;
-  }
+  for (const s of shops) if (await sendRequestToShop(env, s.chat_id, req)) sent++;
   await env.DB.prepare('UPDATE requests SET sent_to = ? WHERE id = ?').bind(sent, reqId).run();
 
   if (!isAdmin(env, chatId)) {
-    await send(env, env.ADMIN_ID, `📥 طلب جديد #${reqId} من ${name || chatId}${fromShop ? ' (محل)' : ''}: ${text || '(صورة)'} — وصل لـ ${sent} محل`);
+    await send(env, env.ADMIN_ID, `📥 طلب جديد #${reqId} من ${name || chatId}${fromShop ? ' (محل)' : ''}: ${fullText || fullItem || '(صورة)'} — وصل لـ ${sent} محل`);
   }
-  if (sent === 0) return send(env, chatId, `استلمنا طلبك #${reqId} 👍 ما فيه محلات متاحة الحين، بنرجع لك أول ما يرد أحد.`);
-  return send(env, chatId, `استلمنا طلبك #${reqId} 👍 وصل لـ ${sent} محل. أول ما يرد أحد بأرسلك السعر والموقع هنا.`);
+  const night = isQuiet() ? '\nأغلب المحلات مسكّرة هالوقت، فممكن يتأخر الرد للصبح.' : '';
+  if (sent === 0) return send(env, chatId, `استلمنا طلبك #${reqId} 👍 ما فيه محلات متاحة الحين، بنرجع لك أول ما يرد أحد.${night}`);
+  return send(env, chatId, `استلمنا طلبك #${reqId} 👍 وصل لـ ${sent} محل. أول ما يرد أحد بأرسلك السعر والموقع هنا.${night}`);
+}
+
+const latinDigits = (t) => String(t || '').replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/٫/g, '.').replace(/(\d)[,٬](?=\d{3})/g, '$1');
+
+// Price in riyals, or null. A number next to «ريال» wins over other numbers in the text.
+function parsePrice(raw) {
+  const t = latinDigits(raw);
+  const m = t.match(/(\d+(?:\.\d+)?)\s*(?:ريال|ر\.?\s?س|sar|sr)/i) || t.match(/\d+(?:\.\d+)?/);
+  const n = m ? Number(m[1] || m[0]) : 0;
+  return n > 0 && n <= MAX_PRICE_SAR ? n : null;
 }
 
 async function priceStep(env, msg, data) {
   const chatId = msg.chat.id;
   const price = (msg.text || '').trim().slice(0, 100);
   if (!price) return send(env, chatId, 'اكتب السعر (مثل: 35 ريال).');
-  const num = Number((price.replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).match(/\d+(\.\d+)?/) || [])[0]);
-  if (!num || num > MAX_PRICE_SAR) return send(env, chatId, 'اكتب السعر برقم واضح بالريال (مثل: 35 ريال).', { reply_markup: { force_reply: true } });
+  if (!parsePrice(price)) return send(env, chatId, 'اكتب السعر برقم واضح بالريال (مثل: 35 ريال).', { reply_markup: { force_reply: true } });
   if (hasContactOrLink(price)) return send(env, chatId, 'اكتب السعر وملاحظة قصيرة بس، بدون أرقام جوال أو روابط.', { reply_markup: { force_reply: true } });
   const t = await textCheck(env, price);
   if (t && t.inappropriate) { await clearState(env, chatId); return giveStrike(env, msg, 'نص'); }
@@ -756,29 +906,174 @@ async function recordOffer(env, shopId, reqId, available, price) {
   const existing = await env.DB.prepare('SELECT id FROM offers WHERE request_id = ? AND shop_id = ?').bind(reqId, shopId).first();
   if (existing) return send(env, shopId, `رديت على الطلب #${reqId} قبل 👍`);
 
-  await env.DB.prepare('INSERT INTO offers (request_id, shop_id, available, price, created_at) VALUES (?, ?, ?, ?, ?)')
-    .bind(reqId, shopId, available, price, now()).run();
-  if (!available) return;
+  const quality = available ? QUALITY_WORDS.findIndex((re) => re && re.test(price)) : -1;
+  const res = await env.DB.prepare('INSERT INTO offers (request_id, shop_id, available, price, price_sar, quality, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .bind(reqId, shopId, available, price, available ? parsePrice(price) : null, quality > 0 ? quality : null, now()).run();
+  if (!available) return allSaidNo(env, req);
 
   if (req.status === 'closed') return send(env, shopId, `شكرًا! العميل قفل الطلب #${reqId} قبل ردّك.`);
-  const count = (await env.DB.prepare('SELECT COUNT(*) AS c FROM offers WHERE request_id = ? AND available = 1').bind(reqId).first()).c;
-  if (req.status === 'open') await env.DB.prepare("UPDATE requests SET status = 'found' WHERE id = ?").bind(reqId).run();
-  if (count > MAX_OFFERS_TO_CUSTOMER) return send(env, shopId, `شكرًا! وصل العميل ${MAX_OFFERS_TO_CUSTOMER} ردود قبلك على الطلب #${reqId}.`);
+  if (req.status === 'open') await env.DB.prepare("UPDATE requests SET status = 'found' WHERE id = ? AND status = 'open'").bind(reqId).run();
+  await showOffers(env, reqId, true);
 
-  const link = mapsLink(shop);
-  const contact = shop.username ? `\n💬 @${shop.username}` : '';
-  await send(env, req.customer_id,
-    `✅ لقيناها! طلب #${reqId}\n🏪 ${shop.name}\n💰 ${price}${link ? '\n📍 ' + link : ''}${contact}\n\nقل لهم إنك جاي من «وين احصل للجوالات»`);
-  if (shop.lat != null && shop.lon != null) {
-    await tg(env, 'sendLocation', { chat_id: req.customer_id, latitude: shop.lat, longitude: shop.lon });
+  // The price is already with the customer; these taps only add details to it.
+  const offer = await getOffer(env, res.meta.last_row_id);
+  const next = nextOfferQuestion(offer);
+  return send(env, shopId, `وصل ردّك للعميل على الطلب #${reqId} ✅${next ? '\n\n' + next.text : ''}`, next ? kb(next.rows) : {});
+}
+
+// ---------------------------------------------------------------- offers shown to the customer
+const QUALITY = ['', 'أصلي', 'تجاري', 'مستعمل'];
+const QUALITY_WORDS = [null, /[أا]صلي|original/i, /تجاري|كوبي|copy/i, /مستعمل|used/i];
+const WARRANTY = { 0: 'بدون ضمان', 7: 'ضمان أسبوع', 30: 'ضمان شهر', 90: 'ضمان 3 شهور', 365: 'ضمان سنة' };
+
+function nextOfferQuestion(o) {
+  if (!o.quality) {
+    return { text: 'القطعة وش حالتها؟', rows: [[1, 2, 3].map((q) => ({ text: QUALITY[q], callback_data: `oq:${o.id}:${q}` }))] };
   }
-  return send(env, shopId, `وصل ردّك للعميل على الطلب #${reqId} ✅`);
+  if (o.warranty_days == null && !/ضمان/.test(o.price || '')) {
+    const b = (d) => ({ text: WARRANTY[d], callback_data: `ow:${o.id}:${d}` });
+    return { text: 'والضمان؟', rows: [[b(0), b(7)], [b(30), b(90), b(365)]] };
+  }
+  return null;
+}
+
+const timeRiyadh = (t) => {
+  const d = riyadh(t), h = d.getUTCHours();
+  return `${h % 12 || 12}:${String(d.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'ص' : 'م'}`;
+};
+const metres = (m) => (m < 1000 ? `${m} م` : `${(m / 1000).toFixed(1)} كم`);
+const holdActive = (o) => (o.hold_status === 'pending' || o.hold_status === 'confirmed') && o.hold_until > now();
+
+async function offersMessage(env, req) {
+  const offers = (await env.DB.prepare(`SELECT o.*, s.name, s.username, s.lat, s.lon, s.maps_url FROM offers o JOIN shops s ON s.chat_id = o.shop_id
+    WHERE o.request_id = ? AND o.available = 1 AND COALESCE(o.hold_status, '') != 'declined' AND s.status = 'active'`).bind(req.id).all()).results;
+  for (const o of offers) o.dist = req.lat != null && o.lat != null ? distanceM(req.lat, req.lon, o.lat, o.lon) : null;
+  const price = (o) => o.price_sar ?? Infinity;
+  offers.sort((a, b) => (price(a) === price(b) ? (a.dist ?? Infinity) - (b.dist ?? Infinity) || a.id - b.id : price(a) - price(b)));
+  const top = offers.slice(0, MAX_OFFERS_TO_CUSTOMER);
+  if (!top.length) return null;
+
+  const lines = top.map((o, i) => {
+    const raw = o.price || '';
+    const plain = o.price_sar != null && /^[\d.,\s]*(ريال|ر\.?س)?\s*$/.test(latinDigits(raw));
+    const tags = [plain ? `${o.price_sar} ريال` : raw];
+    if (o.quality && !QUALITY_WORDS[o.quality].test(raw)) tags.push(QUALITY[o.quality]);
+    if (o.warranty_days != null) tags.push(WARRANTY[o.warranty_days]);
+    return `${i + 1}. 🏪 ${o.name}\n💰 ${tags.join(' · ')}` + (o.dist != null ? `\n📍 يبعد عنك ${metres(o.dist)}` : '') + (o.username ? `\n💬 @${o.username}` : '') +
+      (holdActive(o) ? `\n🔒 ${o.hold_status === 'confirmed' ? 'محجوزة لك' : 'ننتظر تأكيد المحل'} لين ${timeRiyadh(o.hold_until)}` : '');
+  });
+  const rows = top.map((o, i) => {
+    const row = [holdActive(o) ? { text: `✖️ إلغاء حجز ${i + 1}`, callback_data: `hx:${o.id}` } : { text: `🔒 احجز ${i + 1} لمدة ساعة`, callback_data: `bk:${o.id}` }];
+    const link = mapsLink(o);
+    if (link) row.push({ text: `📍 موقع ${i + 1}`, url: link });
+    return row;
+  });
+  if (req.lat == null && top.some((o) => o.lat != null)) rows.push([{ text: '📏 كم تبعد عني؟', callback_data: `nr:${req.id}` }]);
+  const what = req.text || req.item;
+  const text = `✅ لقيناها! طلب #${req.id}${what ? `\n🔎 ${what.slice(0, 120)}` : ''}\n${offers.length > 1 ? `${offers.length} عروض، الأرخص أول:` : ''}\n${lines.join('\n\n')}\n\nقل لهم إنك جاي من «وين احصل للجوالات»`;
+  return { text, count: offers.length, extra: { link_preview_options: { is_disabled: true }, ...kb(rows) } };
+}
+
+// Keeps one offers message per request. notify: post a fresh one (the customer gets a sound) and
+// remove the old one; otherwise edit it silently. After MAX_OFFERS_TO_CUSTOMER offers, only edits.
+async function showOffers(env, reqId, notify) {
+  const req = await getRequest(env, reqId);
+  if (!req) return;
+  const m = await offersMessage(env, req);
+  if (!m) return;
+  if (req.offers_msg_id && (!notify || m.count > MAX_OFFERS_TO_CUSTOMER)) {
+    return tg(env, 'editMessageText', { chat_id: req.customer_id, message_id: req.offers_msg_id, text: m.text, ...m.extra });
+  }
+  const r = await send(env, req.customer_id, m.text, m.extra);
+  if (!r || !r.ok) return;
+  // Two shops can answer at the same moment: whoever swaps the id removes the message it replaced.
+  let old = req.offers_msg_id;
+  for (let i = 0; i < 5; i++) {
+    const swap = await env.DB.prepare('UPDATE requests SET offers_msg_id = ? WHERE id = ? AND offers_msg_id IS ?').bind(r.result.message_id, reqId, old ?? null).run();
+    if (swap.meta.changes) break;
+    old = (await getRequest(env, reqId))?.offers_msg_id;
+  }
+  if (old) await tg(env, 'deleteMessage', { chat_id: req.customer_id, message_id: old });
+  const fresh = await offersMessage(env, req);
+  if (fresh && fresh.count !== m.count) await tg(env, 'editMessageText', { chat_id: req.customer_id, message_id: r.result.message_id, text: fresh.text, ...fresh.extra });
+}
+
+// Every shop answered «ما عندي»: tell the customer now instead of leaving them waiting.
+async function allSaidNo(env, req) {
+  if (req.status !== 'open' || !req.sent_to) return;
+  const c = await env.DB.prepare('SELECT COUNT(*) AS total, COALESCE(SUM(available), 0) AS yes FROM offers WHERE request_id = ?').bind(req.id).first();
+  if (c.yes || c.total < req.sent_to) return;
+  const r = await env.DB.prepare("UPDATE requests SET status = 'closed', outcome = 'not_found' WHERE id = ? AND status = 'open'").bind(req.id).run();
+  if (r.meta.changes) await send(env, req.customer_id, `ردّت كل المحلات على طلبك #${req.id}، وللأسف ما هي متوفرة عندهم 😔 جرّب بعد كم يوم، أو اطلبها باسم أو موديل ثاني.`);
+}
+
+async function nearStep(env, msg, data) {
+  const chatId = msg.chat.id;
+  if (!msg.location) {
+    await clearState(env, chatId);
+    await send(env, chatId, 'تمام، بدون الموقع 👍', removeKb);
+    return msg.text || msg.photo ? handleUpdate(env, { message: msg }) : undefined;
+  }
+  await clearState(env, chatId);
+  await env.DB.prepare('UPDATE requests SET lat = ?, lon = ? WHERE id = ? AND customer_id = ?').bind(msg.location.latitude, msg.location.longitude, data.reqId, chatId).run();
+  await send(env, chatId, 'هذي العروض مع المسافة عنك 👇', removeKb);
+  return showOffers(env, data.reqId, true);
+}
+
+// ---------------------------------------------------------------- one-hour hold
+async function holdOffer(env, chatId, offer, req, answer) {
+  if (req.status === 'closed') return answer('الطلب انتهى');
+  if (holdActive(offer)) return answer('محجوزة لك من قبل');
+  if (offer.hold_status === 'declined') return answer('المحل قال إنها خلصت');
+  const me = await getShop(env, chatId);
+  if (me && me.status === 'blocked') return answer('حسابك موقوف');
+  const today = (await env.DB.prepare("SELECT COUNT(*) AS c FROM audit WHERE action = 'hold' AND actor = ? AND at > ?").bind(String(chatId), now() - 86400).first()).c;
+  if (today >= MAX_HOLDS_PER_DAY) return answer(`وصلت حد الحجوزات اليوم (${MAX_HOLDS_PER_DAY})`);
+
+  const until = now() + HOLD_SEC;
+  const r = await env.DB.prepare("UPDATE offers SET hold_status = 'pending', hold_until = ? WHERE id = ? AND COALESCE(hold_status, '') NOT IN ('pending', 'confirmed', 'declined')").bind(until, offer.id).run();
+  if (!r.meta.changes) return answer('جرّب بعد شوي');
+  await audit(env, chatId, 'hold', offer.shop_id, `#${req.id}`);
+  await answer('أرسلنا الحجز للمحل');
+  // One hold per request: choosing another shop frees the first one.
+  const others = (await env.DB.prepare("SELECT * FROM offers WHERE request_id = ? AND id != ? AND hold_status IN ('pending', 'confirmed')").bind(req.id, offer.id).all()).results;
+  for (const o of others) await cancelHold(env, o, req);
+  await send(env, offer.shop_id,
+    `🔔 حجز على الطلب #${req.id}\n🔎 ${req.text || req.item || '(القطعة في الصورة)'}\n💰 ${offer.price}\n\nالعميل بيمرّك قبل ${timeRiyadh(until)}. تخليها له؟`,
+    kb([[{ text: '👍 محجوزة له', callback_data: `hk:${offer.id}` }, { text: '❌ خلصت', callback_data: `hd:${offer.id}` }]]));
+  await showOffers(env, req.id, false);
+  return send(env, chatId, `أرسلنا حجزك للمحل 🔒 بنعلمك أول ما يأكد. عند المحل قل لهم: طلب #${req.id}`);
+}
+
+async function cancelHold(env, offer, req) {
+  await env.DB.prepare("UPDATE offers SET hold_status = 'cancelled' WHERE id = ?").bind(offer.id).run();
+  await send(env, offer.shop_id, `↩️ العميل ألغى حجز الطلب #${req.id}. تقدر تبيعها.`);
+}
+
+async function shopHoldAnswer(env, offer, req, ok) {
+  const shop = await getShop(env, offer.shop_id);
+  const r = await env.DB.prepare("UPDATE offers SET hold_status = ? WHERE id = ? AND hold_status = 'pending' AND hold_until > ?").bind(ok ? 'confirmed' : 'declined', offer.id, now()).run();
+  if (!r.meta.changes) return send(env, offer.shop_id, `الحجز على الطلب #${req.id} انتهى أو انلغى.`);
+  if (ok) {
+    await send(env, offer.shop_id, `تمام ✅ خلّها له لين ${timeRiyadh(offer.hold_until)}. بيقول لك: طلب #${req.id}`);
+    await showOffers(env, req.id, false);
+    await send(env, req.customer_id, `✅ «${shop.name}» أكّد الحجز. القطعة لك لين ${timeRiyadh(offer.hold_until)}. قل لهم: طلب #${req.id}`);
+    if (shop.lat != null && shop.lon != null) await tg(env, 'sendLocation', { chat_id: req.customer_id, latitude: shop.lat, longitude: shop.lon });
+    return;
+  }
+  await send(env, offer.shop_id, 'تمام، شكرًا على سرعة الرد 👍');
+  const left = await offersMessage(env, req);
+  await send(env, req.customer_id, `نعتذر، «${shop.name}» يقول القطعة خلصت 😔${left ? ' شوف باقي العروض 👇' : ' وما بقى عرض ثاني على هالطلب.'}`);
+  if (left) return showOffers(env, req.id, true);
+  if (req.offers_msg_id) await tg(env, 'deleteMessage', { chat_id: req.customer_id, message_id: req.offers_msg_id });
+  // Back to waiting for other shops; the cron closes it if nobody else has it.
+  await env.DB.prepare("UPDATE requests SET status = 'open', offers_msg_id = NULL WHERE id = ?").bind(req.id).run();
 }
 
 // ---------------------------------------------------------------- callbacks
 async function handleCallback(env, cq) {
   const chatId = cq.from.id;
-  const [action, idStr] = (cq.data || '').split(':');
+  const [action, idStr, arg] = (cq.data || '').split(':');
   const id = Number(idStr);
   const answer = (text) => tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, text });
   const clearButtons = () => cq.message && tg(env, 'editMessageReplyMarkup', {
@@ -792,6 +1087,86 @@ async function handleCallback(env, cq) {
     const who = [cq.from.first_name, cq.from.last_name].filter(Boolean).join(' ') || chatId;
     await deleteAccount(env, chatId, who);
     return send(env, chatId, 'تم حذف حسابك وبياناتك ✅ لو حبيت ترجع، أرسل أي رسالة أو /shop للمحلات.', removeKb);
+  }
+
+  if (['za', 'zs', 'zr', 'zd'].includes(action) && isAdmin(env, chatId)) {
+    await clearButtons();
+    await answer('');
+    return zoneCallback(env, chatId, action, id, arg);
+  }
+
+  if (action === 'dy' || action === 'dn' || action === 'ds') {
+    const st = await getState(env, chatId);
+    await clearButtons();
+    await answer('');
+    if (!st || st.kind !== 'demo' || st.data.asked) return;
+    if (action === 'dy') {
+      await setState(env, chatId, 'demo', { ...st.data, asked: true });
+      return send(env, chatId, 'كم سعرها عندك؟ (تجربة)\nاكتب السعر، مثل: 35 ريال', { reply_markup: { force_reply: true } });
+    }
+    if (action === 'dn') await send(env, chatId, 'تمام 👍 بضغطة وحدة وخلصت، والطلب يروح لغيرك.');
+    return askPhone(env, chatId, st.data);
+  }
+
+  if (action === 'un') {
+    const st = await getState(env, chatId);
+    await clearButtons();
+    await answer('');
+    if (!st || st.kind !== 'shop_sign' || !st.data.nonce || st.data.nonce !== arg) return;
+    return signAccepted(env, chatId, { ...st.data, name: st.data.sign_text.trim().slice(0, 80) });
+  }
+
+  if (action === 'ca') {
+    const st = await getState(env, chatId);
+    await clearButtons();
+    await answer('');
+    if (!st || st.kind !== 'clarify' || !(await takeState(env, chatId, 'clarify', arg))) return;
+    return submitRequest(env, st.data, st.data.options[id] || '');
+  }
+
+  if (action === 'oq' || action === 'ow') {
+    const o = await getOffer(env, id);
+    const v = Number(arg);
+    if (!o || o.shop_id !== chatId || !(action === 'oq' ? QUALITY[v] : WARRANTY[v])) { await answer(''); return; }
+    await env.DB.prepare(`UPDATE offers SET ${action === 'oq' ? 'quality' : 'warranty_days'} = ? WHERE id = ?`).bind(v, id).run();
+    await answer('تم');
+    const fresh = await getOffer(env, id);
+    const next = nextOfferQuestion(fresh);
+    if (cq.message) {
+      await tg(env, 'editMessageText', { chat_id: chatId, message_id: cq.message.message_id,
+        text: next ? `الطلب #${o.request_id}: ${next.text}` : `✅ اكتمل ردّك على الطلب #${o.request_id}، والعميل يشوفه الحين.`,
+        reply_markup: { inline_keyboard: next ? next.rows : [] } });
+    }
+    return showOffers(env, o.request_id, false);
+  }
+
+  if (action === 'nr') {
+    const req = await getRequest(env, id);
+    await answer('');
+    if (!req || req.customer_id !== chatId) return;
+    await setState(env, chatId, 'near', { reqId: id });
+    return send(env, chatId, 'اضغط «📍 أرسل موقعي» ونحسب لك المسافة. ما نعطي موقعك لأي محل.',
+      { reply_markup: { keyboard: [[{ text: '📍 أرسل موقعي', request_location: true }], [{ text: 'إلغاء' }]], resize_keyboard: true, one_time_keyboard: true } });
+  }
+
+  if (action === 'bk' || action === 'hx') {
+    const o = await getOffer(env, id);
+    const req = o && (await getRequest(env, o.request_id));
+    if (!req || req.customer_id !== chatId) { await answer('العرض ما عاد موجود'); return; }
+    if (action === 'bk') return holdOffer(env, chatId, o, req, answer);
+    if (!holdActive(o)) { await answer('ما فيه حجز'); return; }
+    await answer('انلغى الحجز');
+    await cancelHold(env, o, req);
+    return showOffers(env, req.id, false);
+  }
+
+  if (action === 'hk' || action === 'hd') {
+    const o = await getOffer(env, id);
+    const req = o && (await getRequest(env, o.request_id));
+    if (!req || o.shop_id !== chatId) { await answer('الحجز ما عاد موجود'); return; }
+    await answer('');
+    await clearButtons();
+    return shopHoldAnswer(env, o, req, action === 'hk');
   }
 
   if (action === 'y' || action === 'n') {
@@ -857,9 +1232,10 @@ async function handleCallback(env, cq) {
     if (!req || req.customer_id !== chatId || req.outcome) { await answer(''); await clearButtons(); return; }
     await env.DB.prepare("UPDATE requests SET outcome = ?, status = 'closed' WHERE id = ?")
       .bind(action === 'f1' ? 'bought' : 'not_found', id).run();
+    await env.DB.prepare("UPDATE offers SET hold_status = 'done' WHERE request_id = ? AND hold_status IN ('pending', 'confirmed')").bind(id).run();
     // Shops that said «عندي» but the customer didn't find it: a point shown to the admin only. Never blocks.
     if (action === 'f0') {
-      await env.DB.prepare('UPDATE shops SET misses = COALESCE(misses, 0) + 1 WHERE chat_id IN (SELECT shop_id FROM offers WHERE request_id = ? AND available = 1)').bind(id).run();
+      await env.DB.prepare('UPDATE shops SET misses = COALESCE(misses, 0) + 1 WHERE chat_id IN (SELECT shop_id FROM offers WHERE request_id = ? AND available = 1 AND COALESCE(hold_status, \'\') != \'declined\')').bind(id).run();
     }
     await clearButtons();
     await answer('شكرًا');
@@ -887,14 +1263,70 @@ async function missesReport(db) {
   return '\n\n⚠️ قالوا «عندي» والعميل ما لقاها (لك بس):\n' + rows.map((r) => `• ${r.name}: ${r.misses} من ${r.yes}`).join('\n');
 }
 
-async function zoneStep(env, msg) {
+const ZONE_SIZES = [300, 600, 1000, 2000, 5000];
+
+async function showZones(env, chatId, intro = '') {
+  const zones = await getZones(env);
+  const lines = zones.map((z, i) => `${i + 1}. ${z.name} (${metres(z.radius)} من الوسط)\n${mapsLink(z)}`);
+  const rows = [[{ text: '➕ أضف منطقة', callback_data: 'za:0' }]];
+  for (const z of zones) if (z.id) rows.push([{ text: `📐 حجم «${z.name.slice(0, 25)}»`, callback_data: `zs:${z.id}` }, { text: '🗑 احذفها', callback_data: `zd:${z.id}` }]);
+  return send(env, chatId, `${intro}📍 المناطق اللي نقبل محلاتها:\n\n${lines.join('\n\n')}` + (zones[0].id ? '' : '\n\nأول ما تضيف منطقة، نقبل المحلات اللي داخل مناطقك بس.'),
+    { link_preview_options: { is_disabled: true }, ...kb(rows) });
+}
+
+const zoneSizeKb = (id) => kb([0, 2, 4].map((i) => ZONE_SIZES.slice(i, i + 2).map((m) => ({ text: metres(m), callback_data: `zr:${id}:${m}` }))));
+
+// Coordinates from a shared location or a Google Maps link (short links are followed).
+async function pointFrom(msg) {
+  if (msg.location) return { lat: msg.location.latitude, lon: msg.location.longitude };
+  const link = (msg.text || '').match(/https:\/\/\S+/);
+  if (!link) return null;
+  try {
+    let u = new URL(link[0]);
+    if (['maps.app.goo.gl', 'goo.gl'].includes(u.hostname)) u = new URL((await withTimeout(fetch(u.href), 8000)).url);
+    if (!/(^|\.)google\.[a-z.]+$/.test(u.hostname)) return null;
+    const t = decodeURIComponent(u.href);
+    const m = t.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/) || t.match(/[?&](?:q|query|ll)=(-?\d+\.\d+),\s*\+?(-?\d+\.\d+)/) || t.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+    return m ? { lat: Number(m[1]), lon: Number(m[2]) } : null;
+  } catch (e) { console.log('map link error', e && e.message); return null; }
+}
+
+async function zoneStep(env, msg, state) {
   const chatId = msg.chat.id;
-  if (!isAdmin(env, chatId) || !msg.location) { await clearState(env, chatId); return send(env, chatId, 'ما تغيّرت المنطقة.'); }
-  const z = await getZone(env);
-  const nz = { lat: msg.location.latitude, lon: msg.location.longitude, radius: z.radius };
-  await setZone(env, nz);
+  if (state.kind === 'zone_name') {
+    const name = cleanLine(msg.text, 40);
+    if (!name || name.startsWith('/')) return send(env, chatId, 'اكتب اسم المنطقة، مثل: شارع أبو بكر الصديق');
+    await setState(env, chatId, 'zone_loc', { name });
+    return send(env, chatId, `تمام. الحين أرسل موقع وسط «${name}»:\n📎 ← الموقع ← حرّك الخريطة لوسط الشارع ← أرسل.\nأو الصق رابط المكان من خرائط قوقل.`);
+  }
+  const at = await pointFrom(msg);
+  if (!at) return send(env, chatId, 'ما قدرت أقرأ الموقع. أرسله من 📎 ← الموقع، أو أرسل /cancel');
+  const old = (await getZones(env)).filter((z) => z.id);
+  const zone = { id: Math.max(0, ...old.map((z) => z.id)) + 1, name: state.data.name, ...at, radius: 600 };
+  await saveZones(env, [...old, zone]);
   await clearState(env, chatId);
-  return send(env, chatId, `✅ مركز المنطقة صار ${mapsLink(nz)} بنصف قطر ${nz.radius} م.`);
+  await audit(env, chatId, 'zone_add', zone.id, zone.name);
+  return send(env, chatId, `✅ انضافت «${zone.name}» بحجم ${metres(zone.radius)} من الوسط لكل جهة. لو تبي حجم ثاني اضغطه:`, zoneSizeKb(zone.id));
+}
+
+async function zoneCallback(env, chatId, action, id, arg) {
+  if (action === 'za') {
+    await setState(env, chatId, 'zone_name');
+    return send(env, chatId, 'وش اسم المنطقة؟ مثل: شارع أبو بكر الصديق');
+  }
+  const zones = await getZones(env);
+  const zone = id && zones.find((z) => z.id === id);
+  if (!zone) return send(env, chatId, 'هالمنطقة انحذفت. أرسل /zone');
+  if (action === 'zs') return send(env, chatId, `كم حجم «${zone.name}» من الوسط لكل جهة؟`, zoneSizeKb(id));
+  if (action === 'zr') {
+    if (!ZONE_SIZES.includes(Number(arg))) return;
+    zone.radius = Number(arg);
+    await saveZones(env, zones);
+    return showZones(env, chatId, `✅ صار حجم «${zone.name}» ${metres(zone.radius)}.\n\n`);
+  }
+  await saveZones(env, zones.filter((z) => z.id !== id));
+  await audit(env, chatId, 'zone_delete', id, zone.name);
+  return showZones(env, chatId, `🗑 انحذفت «${zone.name}». المحلات المسجّلة فيها تبقى شغّالة.\n\n`);
 }
 
 async function handleAdminCommand(env, chatId, text) {
@@ -918,6 +1350,14 @@ async function handleAdminCommand(env, chatId, text) {
       `متوسط وقت أول رد: ${avg ? Math.round(avg / 60) + ' دقيقة' : '—'}\n` +
       `المحلات: ${shops.a || 0} تستقبل الحين، ${shops.p || 0} ينتظر التفعيل\n` +
       `محلات ردّت آخر 7 أيام: ${responsive}` + (await missesReport(db)));
+    return true;
+  }
+  if (text === '/week') { await weeklyReport(env); return true; }
+  if (text === '/invite') {
+    const u = await botUsername(env);
+    if (!u) { await send(env, chatId, 'ما قدرت أجيب رابط البوت الحين. جرّب بعد شوي.'); return true; }
+    await send(env, chatId, 'انسخ الرسالة الجاية وأرسلها للمحل 👇');
+    await send(env, chatId, inviteText(u), { link_preview_options: { is_disabled: true } });
     return true;
   }
   if (text === '/shops') {
@@ -986,21 +1426,7 @@ async function handleAdminCommand(env, chatId, text) {
     await send(env, chatId, `اكتب ردك على ${who ? who.name + ' — ' : ''}${to}:\n(أو اضغط «رد» على رسالة الدعم نفسها)`);
     return true;
   }
-  if (text.startsWith('/zone')) {
-    const z = await getZone(env);
-    const parts = text.split(/\s+/).slice(1);
-    if (parts.length === 1 && Number(parts[0]) > 0) {
-      await setZone(env, { ...z, radius: Math.round(Number(parts[0])) });
-      await send(env, chatId, `✅ نصف قطر المنطقة صار ${Math.round(Number(parts[0]))} م.`);
-      return true;
-    }
-    await setState(env, chatId, 'zone');
-    await send(env, chatId,
-      `المنطقة الحالية: ${mapsLink(z)} بنصف قطر ${z.radius} م.
-
-لتغيير المركز أرسل موقع (📎 ← الموقع) وسط شارع المحلات. ولتغيير نصف القطر: /zone 800`);
-    return true;
-  }
+  if (text === '/zone' || text === '/zones') { await showZones(env, chatId); return true; }
   if (text.startsWith('/broadcast')) {
     const body = text.replace('/broadcast', '').trim();
     if (!body) { await send(env, chatId, 'اكتب الرسالة بعد الأمر: /broadcast نص الرسالة'); return true; }
@@ -1014,13 +1440,64 @@ async function handleAdminCommand(env, chatId, text) {
 }
 
 // ---------------------------------------------------------------- scheduled jobs
+const isQuiet = () => { const h = riyadh().getUTCHours(); return h >= QUIET_FROM_HOUR && h < QUIET_TO_HOUR; };
+
+// Customer didn't answer our question: send the request as written.
+async function sendUnanswered(env) {
+  const rows = (await env.DB.prepare("SELECT chat_id, data FROM state WHERE kind = 'clarify' AND updated_at < ? LIMIT 3").bind(now() - CLARIFY_WAIT_SEC).all()).results;
+  for (const r of rows) {
+    const d = JSON.parse(r.data);
+    if (await takeState(env, r.chat_id, 'clarify', d.nonce)) await submitRequest(env, d);
+  }
+}
+
+// 15 minutes with no «عندي»: remind the shops that haven't answered, and tell the customer.
+async function remindShops(env) {
+  if (isQuiet()) return;
+  const reqs = (await env.DB.prepare("SELECT * FROM requests WHERE status = 'open' AND reminded_at IS NULL AND created_at < ? ORDER BY id LIMIT 10").bind(now() - REMIND_AFTER_SEC).all()).results;
+  let budget = MAX_REMINDERS_PER_RUN;
+  for (const r of reqs) {
+    const shops = (await env.DB.prepare(`SELECT chat_id FROM shops WHERE ${RECEIVING} AND chat_id != ?
+      AND NOT EXISTS (SELECT 1 FROM offers o WHERE o.request_id = ? AND o.shop_id = shops.chat_id)
+      AND NOT EXISTS (SELECT 1 FROM audit a WHERE a.action = 'hide_photo' AND a.actor = CAST(shops.chat_id AS TEXT) AND a.target = ?)
+      LIMIT ${MAX_REMINDERS_PER_RUN}`).bind(now(), r.customer_id, r.id, String(r.id)).all()).results;
+    if (shops.length + 1 > budget && budget < MAX_REMINDERS_PER_RUN) break; // next run
+    const mine = await env.DB.prepare('UPDATE requests SET reminded_at = ? WHERE id = ? AND reminded_at IS NULL').bind(now(), r.id).run();
+    if (!mine.meta.changes) continue;
+    budget -= shops.length + 1;
+    let n = 0;
+    for (const s of shops) if (await sendRequestToShop(env, s.chat_id, r, true)) n++;
+    await send(env, r.customer_id, n
+      ? `طلبك #${r.id} للحين ما لقيناه، وذكّرنا ${n} محل ⏰ أول ما يرد أحد بنرسل لك.`
+      : `طلبك #${r.id} للحين ما لقيناه، وما فيه محلات ثانية فاتحة الحين. بنعلمك لو تغيّر شي.`);
+  }
+}
+
+async function expireHolds(env) {
+  const rows = (await env.DB.prepare("SELECT o.*, r.customer_id FROM offers o JOIN requests r ON r.id = o.request_id WHERE o.hold_status IN ('pending', 'confirmed') AND o.hold_until <= ? LIMIT 5").bind(now()).all()).results;
+  for (const o of rows) {
+    const mine = await env.DB.prepare("UPDATE offers SET hold_status = 'expired' WHERE id = ? AND hold_status = ?").bind(o.id, o.hold_status).run();
+    if (!mine.meta.changes) continue;
+    await send(env, o.shop_id, `⌛ انتهى وقت حجز الطلب #${o.request_id}. لو ما جاك العميل تقدر تبيعها.`);
+    await send(env, o.customer_id, o.hold_status === 'confirmed' ? `⌛ انتهى وقت حجزك على الطلب #${o.request_id}.` : `⌛ المحل ما أكّد حجزك على الطلب #${o.request_id}. جرّب عرض ثاني أو تواصل معه قبل ما تروح.`);
+    await showOffers(env, o.request_id, false);
+  }
+}
+
 async function runScheduled(env) {
-  const due = (await env.DB.prepare('SELECT * FROM requests WHERE followup_sent = 0 AND status != \'closed\' AND created_at < ? LIMIT 50')
-    .bind(now() - FOLLOWUP_AFTER_SEC).all()).results;
+  await sendUnanswered(env);
+  await expireHolds(env);
+  await remindShops(env);
+  // Requests with an offer: ask after 2 hours (not during a hold). Without one: close some time after the reminder.
+  const due = (await env.DB.prepare(`SELECT r.*, (SELECT COUNT(*) FROM offers o WHERE o.request_id = r.id AND o.available = 1 AND COALESCE(o.hold_status, '') != 'declined') AS yes
+    FROM requests r WHERE followup_sent = 0 AND status != 'closed' AND created_at < ?
+    AND (status = 'found' OR reminded_at < ?)
+    AND NOT EXISTS (SELECT 1 FROM offers o WHERE o.request_id = r.id AND o.hold_status IN ('pending', 'confirmed')) LIMIT 10`)
+    .bind(now() - FOLLOWUP_AFTER_SEC, now() - NO_ANSWER_CLOSE_SEC).all()).results;
   for (const r of due) {
-    await env.DB.prepare('UPDATE requests SET followup_sent = 1 WHERE id = ?').bind(r.id).run();
-    const yes = (await env.DB.prepare('SELECT COUNT(*) AS c FROM offers WHERE request_id = ? AND available = 1').bind(r.id).first()).c;
-    if (yes > 0) {
+    const mine = await env.DB.prepare('UPDATE requests SET followup_sent = 1 WHERE id = ? AND followup_sent = 0').bind(r.id).run();
+    if (!mine.meta.changes) continue;
+    if (r.yes > 0) {
       await send(env, r.customer_id, `بخصوص طلبك #${r.id}: لقيت القطعة؟`,
         kb([[{ text: '✅ لقيتها', callback_data: `f1:${r.id}` }, { text: '❌ لا', callback_data: `f0:${r.id}` }]]));
     } else {
@@ -1032,7 +1509,60 @@ async function runScheduled(env) {
   await ensureWebhook(env);
   await legacyNotice(env);
   await dailyJobs(env);
+  await weeklyJob(env);
 }
+
+// Every Sunday after 9 AM Riyadh time.
+async function weeklyJob(env) {
+  const r = riyadh();
+  if (r.getUTCDay() !== 0 || r.getUTCHours() < 9) return;
+  const key = `weekly:${r.toISOString().slice(0, 10)}`;
+  if (await counter(env, key)) return;
+  await setMeta(env, key, now());
+  await weeklyReport(env);
+}
+
+async function weeklyReport(env) {
+  const db = env.DB, week = 7 * 86400, t = now();
+  const span = async (from, to) => db.prepare(`SELECT COUNT(*) AS total, COUNT(f.first) AS found, AVG(f.first - r.created_at) AS wait,
+      COALESCE(SUM(r.outcome = 'bought'), 0) AS bought
+    FROM requests r LEFT JOIN (SELECT request_id, MIN(created_at) AS first FROM offers WHERE available = 1 GROUP BY request_id) f ON f.request_id = r.id
+    WHERE r.created_at > ? AND r.created_at <= ?`).bind(from, to).first();
+  const a = await span(t - week, t), b = await span(t - 2 * week, t - week);
+  const top = async (extra) => (await db.prepare(`SELECT COALESCE(item, text) AS what, COUNT(*) AS c FROM requests r
+    WHERE created_at > ? AND COALESCE(item, text) IS NOT NULL ${extra} GROUP BY what ORDER BY c DESC, what LIMIT 5`).bind(t - week).all()).results;
+  const items = await top('');
+  const missing = await top('AND NOT EXISTS (SELECT 1 FROM offers o WHERE o.request_id = r.id AND o.available = 1)');
+  const shops = (await db.prepare(`SELECT s.name, COUNT(*) AS c, AVG(o.created_at - r.created_at) AS wait FROM offers o JOIN shops s ON s.chat_id = o.shop_id
+    JOIN requests r ON r.id = o.request_id WHERE o.created_at > ? GROUP BY o.shop_id ORDER BY c DESC, wait LIMIT 5`).bind(t - week).all()).results;
+  const active = (await db.prepare(`SELECT COUNT(*) AS c FROM shops WHERE ${RECEIVING}`).bind(t).first()).c;
+  const holds = (await db.prepare("SELECT COUNT(*) AS c FROM audit WHERE action = 'hold' AND at > ?").bind(t - week).first()).c;
+  const min = (x) => (x == null ? '—' : x < 60 ? 'أقل من دقيقة' : `${Math.round(x / 60)} دقيقة`);
+  const pct = (x) => (x.total ? Math.round((100 * x.found) / x.total) : 0);
+  const list = (rows, f) => rows.map((r) => `• ${f(r)}`).join('\n');
+  return send(env, env.ADMIN_ID, [
+    `📅 أرقام آخر 7 أيام\n\nالطلبات: ${a.total} (الأسبوع اللي قبله: ${b.total})\nلقينا لها عرض: ${a.found} (${pct(a)}%)\nمتوسط أول عرض: ${min(a.wait)}\nالحجوزات: ${holds}\nأكّدوا الشراء: ${a.bought}\nمحلات تستقبل الحين: ${active}`,
+    items.length && `🔝 الأكثر طلبًا:\n${list(items, (r) => `${r.what.slice(0, 60)} (${r.c})`)}`,
+    missing.length && `❗ مطلوبة وما لقيناها:\n${list(missing, (r) => `${r.what.slice(0, 60)} (${r.c})`)}`,
+    shops.length && `🏪 أنشط المحلات:\n${list(shops, (r) => `${r.name}: ${r.c} رد، خلال ${min(r.wait)}`)}`,
+  ].filter(Boolean).join('\n\n').slice(0, 4000));
+}
+
+async function botUsername(env) {
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'bot_username'").first();
+  if (row) return row.value;
+  const r = await tg(env, 'getMe', {});
+  if (!r || !r.ok || !r.result.username) return null;
+  await setMeta(env, 'bot_username', r.result.username);
+  return r.result.username;
+}
+
+const inviteText = (username) =>
+  'السلام عليكم 👋\n' +
+  'عندنا بوت تيليجرام مجاني اسمه «وين احصل للجوالات»: الزبون يطلب القطعة، ويوصلك الطلب على جوالك. عندك؟ تكتب السعر ويجيك الزبون.\n\n' +
+  'سجّل محلك من هنا، وأول شي تشوف طلب تجريبي:\n' +
+  `https://t.me/${username}?start=shop\n\n` +
+  'جهّز صورة لوحة المحل، وسجّل وأنت داخل المحل.';
 
 // Shops registered before verification existed: tell them once to verify (they stop receiving until then).
 async function legacyNotice(env) {
@@ -1130,6 +1660,7 @@ async function ensureWebhook(env) {
       await env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('commands_v3', '1')").run();
     }
     await ensureBotName(env);
+    await botUsername(env);
     return { ok: true, already: true };
   }
   const r = await tg(env, 'setWebhook', {

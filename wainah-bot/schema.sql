@@ -31,7 +31,12 @@ CREATE TABLE IF NOT EXISTS requests (
   sent_to INTEGER NOT NULL DEFAULT 0,
   followup_sent INTEGER NOT NULL DEFAULT 0,
   outcome TEXT, -- bought | not_found
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  item TEXT,             -- clean item name read by the AI (weekly report)
+  reminded_at INTEGER,   -- when the shops were reminded
+  offers_msg_id INTEGER, -- the one offers message in the customer's chat
+  lat REAL,              -- customer location, only if they asked for distances
+  lon REAL
 );
 
 CREATE TABLE IF NOT EXISTS offers (
@@ -41,6 +46,11 @@ CREATE TABLE IF NOT EXISTS offers (
   available INTEGER NOT NULL,
   price TEXT,
   created_at INTEGER NOT NULL,
+  price_sar REAL,
+  quality INTEGER,       -- 1 original | 2 aftermarket | 3 used
+  warranty_days INTEGER, -- 0 = none
+  hold_status TEXT,      -- pending | confirmed | declined | cancelled | expired | done
+  hold_until INTEGER,
   UNIQUE (request_id, shop_id)
 );
 

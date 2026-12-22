@@ -5,6 +5,14 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { handleUpdate, runScheduled, dailyJobs } from '../src/worker.js';
 
+// Fixed clock: noon in Riyadh, movable with tick(). Night hours change the reminders.
+const realNow = Date.now;
+let offset = Date.UTC(2026, 11, 23, 9) - realNow(); // Wednesday
+Date.now = () => realNow() + offset;
+const RealDate = Date;
+globalThis.Date = class extends RealDate { constructor(...a) { a.length ? super(...a) : super(RealDate.now()); } };
+const tick = (sec) => { offset += sec * 1000; };
+
 const sqlite = new DatabaseSync(':memory:');
 sqlite.exec(readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
 const DB = {
@@ -27,13 +35,19 @@ globalThis.fetch = async (url, opts = {}) => {
   const method = url.split('/').pop();
   const body = opts.body instanceof FormData ? { form: true } : JSON.parse(opts.body);
   calls.push({ method, ...body });
-  const result = method === 'getWebhookInfo' ? { url: '' } : method === 'getFile' ? { file_path: `photos/${body.file_id}.jpg` } : { message_id: calls.length };
+  const result = method === 'getWebhookInfo' ? { url: '' } : method === 'getMe' ? { username: 'wain_test_bot' } : method === 'getFile' ? { file_path: `photos/${body.file_id}.jpg` } : { message_id: calls.length };
   return { json: async () => ({ ok: true, result }) };
 };
 // Fake Workers AI: verdict per photo id. Unknown ids look like a clean phone part.
 const verdicts = {};
 const AI = { async run(model, input) {
   const c = input.messages[0].content;
+  if (/gemma/.test(model)) { // request reading
+    if (c.includes('AIDOWN')) throw new Error('AI down');
+    const t = JSON.parse(c.slice(c.lastIndexOf('Message: ') + 9));
+    const ask = t === 'شاشة 13' ? { question: 'أي آيفون 13؟', options: ['آيفون 13', 'آيفون 13 برو'] } : t === 'كفر' ? { question: 'لأي جهاز؟', options: [] } : { question: '', options: [] };
+    return { choices: [{ message: { content: JSON.stringify({ inappropriate: /شتيمة/.test(t), is_item_request: !/مين الادارة|كيف حالك/.test(t), item: t, ...ask }).replace('"options":', '"options:') } }] };
+  }
   if (typeof c === 'string') { // text moderation
     if (c.includes('AIDOWN')) throw new Error('AI down');
     return { response: JSON.stringify({ inappropriate: /شتيمة/.test(c), is_item_request: !/مين الادارة|كيف حالك/.test(c) }) };
@@ -51,6 +65,9 @@ const to = (id) => calls.filter((c) => String(c.chat_id) === String(id));
 const last = (id) => to(id).at(-1);
 const msg = (id, extra) => handleUpdate(env, { message: { chat: { id, type: 'private' }, from: { id, first_name: 'U' + id, username: 'u' + id }, ...extra } });
 const cb = (id, data) => handleUpdate(env, { callback_query: { id: 'q', from: { id }, data, message: { chat: { id }, message_id: 9 } } });
+
+// the practice request has its own test below
+for (let i = 100; i < 420; i++) sqlite.prepare("INSERT INTO meta (key, value) VALUES (?, '1')").run(`demo_done:${i}`);
 
 // two shops sign up automatically: name -> own Saudi phone -> live location inside the zone
 const live = (lat, lon) => ({ location: { latitude: lat, longitude: lon, live_period: 900 } });
@@ -105,12 +122,18 @@ for (let i = 0; i < 5; i++) { await msg(205, { text: '/shop' }); await msg(205, 
 await msg(205, { text: '/shop' });
 assert.match(last(205).text, /حاولت كثير/);
 
-// admin zone: send a location to move the center, then shrink the radius
+// admin zones: add by name + location, pick a size
 await msg(1, { text: '/zone' });
-assert.match(last(1).text, /المنطقة الحالية/);
+assert.match(last(1).text, /الدمام كلها/);
+await cb(1, 'za:0');
+await msg(1, { text: 'شارع أ' });
+await msg(1, { text: 'مو موقع' }); assert.match(last(1).text, /ما قدرت أقرأ/);
 await msg(1, { location: { latitude: 26.44, longitude: 50.11 } });
-assert.match(last(1).text, /مركز المنطقة صار/);
-await msg(1, { text: '/zone 500' });
+assert.match(last(1).text, /انضافت «شارع أ»/);
+await cb(1, 'zr:1:300');
+assert.match(last(1).text, /300 م/);
+await cb(500, 'zd:1'); // not the admin
+await msg(1, { text: '/zone' }); assert.match(last(1).text, /شارع أ/); assert.ok(!/الدمام كلها/.test(last(1).text));
 verdicts.sign206 = goodSign('ص');
 await msg(206, { text: '/shop' }); await msg(206, { text: 'ص' }); await msg(206, contact(206, '+966506666666')); await msg(206, photo('sign206'));
 await msg(206, live(26.45, 50.12)); // ~1.5 km away
@@ -128,7 +151,17 @@ assert.match(last(206).text, /موقوف/);
 await msg(1, { text: '/unblock 206' });
 assert.equal(status(206), 'active');
 await msg(1, { text: '/block 206' });
-await msg(1, { text: '/zone 20000' });
+// a second zone from a maps link: both accept shops
+await cb(1, 'za:0'); await msg(1, { text: 'الرياض' });
+await msg(1, { text: 'https://www.google.com/maps/place/x/@24.70,46.60,17z/data=!3d24.7100!4d46.6700' });
+await cb(1, 'zr:2:1000');
+verdicts.sign208 = goodSign('رر');
+await msg(208, { text: '/shop' }); await msg(208, { text: 'رر' }); await msg(208, contact(208, '+966508888888')); await msg(208, photo('sign208'));
+await msg(208, live(24.711, 46.671));
+assert.equal(status(208), 'active'); assert.match(last(1).text, /وسط «الرياض»/);
+await msg(1, { text: '/block 208' });
+await cb(1, 'zd:1'); await cb(1, 'zd:2');
+assert.match(last(1).text, /الدمام كلها/);
 
 // sign photo checks
 const signFlow = async (id, name, phone, v) => { verdicts['sign' + id] = v; await msg(id, { text: '/shop' }); await msg(id, { text: name }); await msg(id, contact(id, phone)); await msg(id, photo('sign' + id)); };
@@ -215,7 +248,6 @@ const toCustomer = to(500).filter((c) => c.method === 'sendMessage').at(-1);
 assert.match(toCustomer.text, /لقيناها/);
 assert.match(toCustomer.text, /محل ب/);
 assert.match(toCustomer.text, /35 ريال/);
-assert.ok(to(500).some((c) => c.method === 'sendLocation'));
 // double answer blocked
 await cb(102, 'y:1'); await msg(102, { text: '30' });
 assert.match(last(102).text, /قبل/);
@@ -259,6 +291,9 @@ assert.match(last(700).text, /انتظر شوي/);
 
 // follow-ups: make requests old, run cron
 sqlite.exec('UPDATE requests SET created_at = created_at - 10000');
+await runScheduled(env);
+assert.ok(to(101).some((c) => /طلبك #2.*ما فيه محلات ثانية/.test(c.text || '')), 'the only other shop hid that photo, so it is not reminded');
+tick(7000);
 await runScheduled(env);
 assert.match(last(500).text, /لقيت القطعة/);
 assert.match(to(101).filter((c) => c.method === 'sendMessage').at(-1).text, /ما رد أي محل/);
@@ -390,6 +425,110 @@ assert.match(last(1).text, /أنت المدير/);
 assert.equal(sqlite.prepare("SELECT COUNT(*) c FROM meta WHERE key='strike:1'").get().c, 0);
 assert.notEqual(status(1), 'blocked');
 console.log('OPS TESTS PASSED');
+
+// ================= offers release: practice signup, one question, comparison, hold, reminders, weekly
+sqlite.exec("DELETE FROM shops; DELETE FROM offers; DELETE FROM requests; DELETE FROM state; DELETE FROM meta WHERE key LIKE 'last_req%'");
+const btns = (c) => (c.reply_markup?.inline_keyboard || []).flat().map((b) => b.callback_data || b.url);
+const findBtn = (id, prefix) => btns(to(id).filter((c) => btns(c).some((d) => d?.startsWith(prefix))).at(-1)).find((d) => d.startsWith(prefix));
+const n0 = () => sqlite.prepare('SELECT COUNT(*) c FROM requests').get().c;
+const lastText = (id) => to(id).filter((c) => /sendMessage|editMessageText/.test(c.method)).at(-1).text;
+
+// practice request, then a wrong photo and a mismatched name are retried in place
+await msg(1001, { text: '/start shop' });
+await msg(1001, { text: 'محل س' });
+assert.match(last(1001).text, /تجربة/); assert.deepEqual(btns(last(1001)), ['dy:0', 'dn:0', 'ds:0']);
+await cb(1001, 'dy:0'); await msg(1001, { text: 'كثير' }); assert.match(last(1001).text, /برقم/);
+await msg(1001, { text: '٣٥ ريال' });
+assert.match(to(1001).at(-2).text, /محل س[\s\S]*35 ريال/); assert.ok(last(1001).reply_markup.keyboard[0][0].request_contact);
+assert.equal(n0(), 0, 'practice is not a request'); assert.equal(status(1001), undefined);
+await msg(1001, contact(1001, '+966511111111'));
+verdicts.s1 = { ...goodSign('x'), is_shop_sign: false }; await msg(1001, photo('s1')); assert.match(last(1001).text, /أرسل صورة ثانية/);
+verdicts.s2 = { ...goodSign('عالم س'), name_matches: false }; await msg(1001, photo('s2'));
+const un = findBtn(1001, 'un:');
+await cb(1001, 'un:0:bad'); assert.ok(!/المباشر/.test(last(1001).text || ''));
+await cb(1001, un); assert.match(last(1001).text, /الموقع المباشر/);
+await msg(1001, live(26.43, 50.1)); assert.equal(sh(1001).name, 'عالم س');
+await cb(1001, un); assert.equal(sh(1001).status, 'active');
+for (const [id, nm, ph] of [[1002, 'محل ص', '+966511111112'], [1003, 'محل ع', '+966511111113']]) {
+  await msg(id, { text: '/shop' }); await msg(id, { text: nm }); await cb(id, 'ds:0'); await msg(id, contact(id, ph));
+  verdicts['g' + id] = goodSign(nm); await msg(id, photo('g' + id)); await msg(id, live(26.431, 50.101)); assert.equal(status(id), 'active');
+}
+
+// one question with options; stale and double taps do nothing
+await msg(2001, { text: 'شاشة 13' });
+assert.match(last(2001).text, /أي آيفون 13/); assert.equal(n0(), 0);
+const ca = findBtn(2001, 'ca:1');
+await cb(2001, 'ca:1:old'); assert.equal(n0(), 0);
+await Promise.all([cb(2001, ca), cb(2001, ca)]);
+assert.equal(n0(), 1);
+const R = () => sqlite.prepare('SELECT * FROM requests ORDER BY id DESC LIMIT 1').get();
+assert.equal(R().text, 'شاشة 13 (آيفون 13 برو)');
+// typed answer; contact info in it is refused; ignoring it sends the request as written
+await msg(2002, { text: 'كفر' }); await msg(2002, { text: '0501234567' }); assert.match(last(2002).text, /بدون أرقام/);
+await msg(2002, { text: 'شتيمة' }); assert.match(last(2002).text, /إنذار 1/); assert.equal(n0(), 1);
+await msg(2002, { text: 'كفر' }); await msg(2002, { text: 'هونر 90' }); assert.equal(R().text, 'كفر (هونر 90)');
+await msg(2003, { text: 'كفر' }); tick(700); await runScheduled(env); assert.equal(R().text, 'كفر'); assert.equal(R().customer_id, 2003);
+// a part photo with no text: asks the model
+verdicts.part = { inappropriate: false, phone_related: true, item: 'شاشة جوال', needs_model: true };
+await msg(2004, photo('part')); assert.match(last(2004).text, /لأي جهاز/); await msg(2004, { text: 'ايفون 12' });
+assert.equal(R().text, 'ايفون 12'); assert.equal(R().item, 'شاشة جوال (ايفون 12)');
+
+// comparison: one message, cheapest first, details by taps
+await msg(2010, { text: 'بطارية 11' }); const q1 = R().id;
+await cb(1001, `y:${q1}`); await msg(1001, { text: '1,200 ريال' });
+assert.match(last(1001).text, /حالتها/);
+const oA = findBtn(1001, 'oq:').split(':')[1];
+await cb(1002, `oq:${oA}:1`); assert.equal(sqlite.prepare('SELECT quality q FROM offers WHERE id=?').get(oA).q, null, 'another shop cannot edit it');
+await cb(1001, `oq:${oA}:1`); await cb(1001, `ow:${oA}:30`);
+assert.match(lastText(2010), /1200 ريال · أصلي · ضمان شهر/);
+const firstMsg = sqlite.prepare('SELECT offers_msg_id m FROM requests WHERE id=?').get(q1).m;
+await cb(1002, `y:${q1}`); await msg(1002, { text: 'موديل 11 بـ 90 ريال تجاري' });
+assert.ok(calls.some((c) => c.method === 'deleteMessage' && c.message_id === firstMsg), 'old comparison removed');
+assert.match(lastText(2010), /2 عروض[\s\S]*1\. 🏪 محل ص[\s\S]*2\. 🏪 عالم س/);
+assert.ok(findBtn(1002, 'ow:'), 'quality was in the text, asks warranty only');
+const oB = findBtn(1002, 'ow:').split(':')[1];
+// distance
+await cb(2010, `nr:${q1}`); await msg(2010, { location: { latitude: 26.44, longitude: 50.1 } });
+assert.match(lastText(2010), /يبعد عنك/); assert.ok(!to(1002).some((c) => /26\.44/.test(JSON.stringify(c))));
+
+// hold: only the customer can; switching frees the first; confirm, sold out, expiry
+await cb(999, `bk:${oB}`); assert.equal(sqlite.prepare('SELECT hold_status h FROM offers WHERE id=?').get(oB).h, null);
+await cb(2010, `bk:${oA}`); assert.match(last(1001).text, /حجز على الطلب/);
+await cb(2010, `bk:${oB}`); assert.match(last(1001).text, /ألغى حجز/); assert.match(last(1002).text, /حجز على الطلب/);
+await cb(1001, `hk:${oA}`); assert.match(last(1001).text, /انتهى أو انلغى/);
+await cb(1002, `hk:${oB}`); assert.ok(to(2010).some((c) => /أكّد الحجز/.test(c.text || ''))); assert.equal(last(2010).method, 'sendLocation');
+tick(3700); await runScheduled(env);
+assert.ok(to(1002).some((c) => /انتهى وقت حجز/.test(c.text || ""))); assert.equal(sqlite.prepare('SELECT hold_status h FROM offers WHERE id=?').get(oB).h, 'expired');
+await cb(2010, `bk:${oA}`); await cb(1001, `hd:${oA}`);
+assert.ok(to(2010).some((c) => /خلصت 😔 شوف/.test(c.text || ''))); assert.ok(!/عالم س/.test(lastText(2010)));
+await cb(2010, `bk:${oB}`); await cb(1002, `hd:${oB}`); assert.match(lastText(2010), /ما بقى عرض/);
+assert.equal(sqlite.prepare('SELECT status s FROM requests WHERE id=?').get(q1).s, 'open');
+
+// everyone says no: told immediately
+await msg(2011, { text: 'سماعة' }); const q2 = R().id;
+for (const id of [1001, 1002, 1003]) await cb(id, `n:${q2}`);
+assert.match(lastText(2011), /ردّت كل المحلات/); assert.equal(R().status, 'closed');
+
+// reminder: only shops that haven't answered, once, and never at night
+await msg(2012, { text: 'شاحن' }); const q3 = R().id; await cb(1001, `n:${q3}`);
+const rem = (id) => to(id).filter((c) => new RegExp(`تذكير[\\s\\S]*#${q3}\\n`).test(c.text || '')).length;
+tick(1000); await Promise.all([runScheduled(env), runScheduled(env)]); await runScheduled(env);
+assert.deepEqual([rem(1001), rem(1002), rem(1003)], [0, 1, 1]);
+offset = Date.UTC(2026, 11, 26, 23) - realNow(); // Sunday 2 AM Riyadh
+await msg(2013, { text: 'كيبل' }); assert.match(last(2013).text, /للصبح/); const q4 = R().id;
+tick(3 * 3600); await runScheduled(env);
+assert.equal(sqlite.prepare('SELECT status s FROM requests WHERE id=?').get(q4).s, 'open', 'not closed while shops are asleep');
+assert.ok(!to(1).some((c) => /أرقام آخر 7 أيام/.test(c.text || '')));
+tick(4 * 3600 + 60); await runScheduled(env); await runScheduled(env); // 9 AM
+assert.ok(to(2013).some((c) => /ذكّرنا/.test(c.text || "")));
+const weekly = to(1).filter((c) => /أرقام آخر 7 أيام/.test(c.text || ''));
+assert.equal(weekly.length, 1, 'weekly report once');
+console.log(weekly[0].text);
+tick(6400); await runScheduled(env);
+assert.match(lastText(2013), /ما رد أي محل/);
+await msg(1, { text: '/invite' }); assert.match(last(1).text, /t\.me\/wain_test_bot\?start=shop/);
+console.log(to(2010).filter((c) => /عروض/.test(c.text || ''))[0].text);
+console.log('OFFERS TESTS PASSED');
 
 console.log('ALL TESTS PASSED,', calls.length, 'telegram calls');
 
