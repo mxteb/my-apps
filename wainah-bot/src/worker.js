@@ -1633,9 +1633,35 @@ const BOT_COMMANDS = [
       { command: 'claim', description: 'محلي مسجّل باسم غيري' },
       { command: 'close', description: 'للمحل: وقف الطلبات مؤقتًا' },
       { command: 'open', description: 'للمحل: رجّع الطلبات' },
+      { command: 'rename', description: 'للمحل: غيّر اسم المحل' },
       { command: 'delete', description: 'حذف حسابي وبياناتي' },
       { command: 'cancel', description: 'إلغاء' },
 ];
+
+// Shown only in the admin's own chat, above the public commands.
+const ADMIN_COMMANDS = [
+  { command: 'zone', description: 'المدير: مناطق المحلات' },
+  { command: 'invite', description: 'المدير: رسالة دعوة المحلات' },
+  { command: 'week', description: 'المدير: أرقام آخر 7 أيام' },
+  { command: 'stats', description: 'المدير: الإحصائيات' },
+  { command: 'shops', description: 'المدير: قائمة المحلات' },
+  { command: 'log', description: 'المدير: آخر الأحداث' },
+  { command: 'export', description: 'المدير: ملف الطلبات' },
+  { command: 'reply', description: 'المدير: رد على آخر رسالة دعم' },
+  { command: 'block', description: 'المدير: حظر حساب' },
+  { command: 'unblock', description: 'المدير: فك الحظر' },
+  { command: 'broadcast', description: 'المدير: رسالة لكل المحلات' },
+];
+
+// Sends the menus once per list: the key is the list itself, so any change to it is sent again.
+async function ensureCommands(env) {
+  const want = JSON.stringify([env.ADMIN_ID, BOT_COMMANDS, ADMIN_COMMANDS]);
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'commands_sent'").first();
+  if (row && row.value === want) return;
+  const all = await tg(env, 'setMyCommands', { commands: BOT_COMMANDS });
+  const admin = await tg(env, 'setMyCommands', { commands: [...ADMIN_COMMANDS, ...BOT_COMMANDS], scope: { type: 'chat', chat_id: Number(env.ADMIN_ID) } });
+  if (all?.ok && admin?.ok) await setMeta(env, 'commands_sent', want);
+}
 
 const BOT_NAME = 'وين احصل للجوالات';
 
@@ -1655,10 +1681,7 @@ async function ensureWebhook(env) {
     await alertAdmin(env, 'webhook', `تيليجرام ما قدر يوصل للبوت: ${info.result.last_error_message || ''}`);
   }
   if (info && info.ok && info.result.url === want) {
-    if (!(await env.DB.prepare("SELECT 1 FROM meta WHERE key = 'commands_v3'").first())) {
-      await tg(env, 'setMyCommands', { commands: BOT_COMMANDS });
-      await env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('commands_v3', '1')").run();
-    }
+    await ensureCommands(env);
     await ensureBotName(env);
     await botUsername(env);
     return { ok: true, already: true };
@@ -1667,7 +1690,7 @@ async function ensureWebhook(env) {
     url: want, secret_token: env.WEBHOOK_SECRET, allowed_updates: ['message', 'callback_query'], drop_pending_updates: true,
   });
   if (r && r.ok) {
-    await tg(env, 'setMyCommands', { commands: BOT_COMMANDS });
+    await ensureCommands(env);
     await ensureBotName(env);
   }
   return r;

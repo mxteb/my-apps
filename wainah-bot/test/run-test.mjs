@@ -302,6 +302,14 @@ assert.equal(sqlite.prepare('SELECT outcome FROM requests WHERE id=1').get().out
 assert.ok(calls.some((c) => c.method === 'setWebhook' && c.url === 'https://w.example/webhook'));
 assert.equal(calls.filter((c) => c.method === 'setMyName' && c.name === 'وين احصل للجوالات').length, 1);
 
+// menus: admin commands go only to the admin's chat, and are sent once
+const menus = calls.filter((c) => c.method === 'setMyCommands');
+assert.equal(menus.length, 2);
+const names = (m) => m.commands.map((c) => c.command);
+assert.ok(!menus[0].scope && !names(menus[0]).includes('zone') && names(menus[0]).includes('rename'));
+assert.deepEqual(menus[1].scope, { type: 'chat', chat_id: 1 });
+assert.ok(['zone', 'week', 'invite', 'shop'].every((c) => names(menus[1]).includes(c)));
+
 // admin
 await msg(1, { text: '/stats' });
 assert.match(last(1).text, /الطلبات: 3/);
