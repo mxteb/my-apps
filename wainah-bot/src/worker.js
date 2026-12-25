@@ -97,15 +97,11 @@ const WELCOME =
   'محلك مسجّل باسم غيرك؟ /claim\n' +
   'للتواصل مع الإدارة: /support';
 
-const LEGACY_NOTICE =
-  'صار تسجيل المحلات يحتاج تأكيد: رقم الجوال، وصورة لوحة المحل، والموقع المباشر من داخل المحل.\n' +
-  'محلك ما يستقبل طلبات لين تأكده. أرسل /shop وكمّل الخطوات.';
-
 const SHOP_HELP =
   'محلك مسجّل ✅\n' +
   '• إذا وصلك طلب: اضغط «✅ عندي» واكتب السعر، أو «❌ ما عندي».\n' +
   '• إذا حجز العميل القطعة يوصلك تنبيه، وتأكده بضغطة.\n' +
-  '• زبون يدوّر شي ما عندك؟ أرسل صورته أو اسمه هنا ونسأل باقي المحلات.\n' +
+  '• عميل يدوّر شي ما عندك؟ أرسل صورته أو اسمه هنا ونسأل باقي المحلات.\n' +
   '• /close يوقف الطلبات، و/open يرجّعها.\n' +
   '• /rename يغيّر اسم المحل (تحتاج صورة اللوحة الجديدة).\n' +
   '• /delete يحذف حسابك وبياناتك.';
@@ -141,7 +137,7 @@ async function handleUpdate(env, update) {
 
   if (text === '/cancel' || text === 'إلغاء') {
     await clearState(env, chatId);
-    return send(env, chatId, 'تم الإلغاء.', removeKb);
+    return send(env, chatId, 'ألغيناه.', removeKb);
   }
 
   // Admin answers a support message by simply replying to it in Telegram.
@@ -154,7 +150,6 @@ async function handleUpdate(env, update) {
     await clearState(env, chatId);
     if (text.includes('shop')) return startShopSignup(env, msg);
     const shop = await getShop(env, chatId);
-    if (shop && shop.status === 'active' && !shop.phone) return send(env, chatId, LEGACY_NOTICE);
     if (shop && shop.status === 'active') return send(env, chatId, SHOP_HELP);
     return send(env, chatId, WELCOME);
   }
@@ -295,12 +290,13 @@ async function visionRun(env, fileId, prompt, model) {
     messages: [{ role: 'user', content: [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url } }] }],
     max_tokens: model === SIGN_MODEL ? 500 : 200, temperature: 0,
   });
-  const raw = String(out?.response ?? out?.choices?.[0]?.message?.content ?? '');
-  return parseVerdict(raw);
+  return parseVerdict(out);
 }
 
+// Reads the JSON verdict out of a model's answer; null if there is none.
 // Models sometimes drop the closing quote of a key ("options:[]).
-function parseVerdict(raw) {
+function parseVerdict(out) {
+  const raw = out?.response ?? out?.choices?.[0]?.message?.content;
   const m = String(raw || '').match(/\{[\s\S]*\}/);
   if (!m) return null;
   try { return JSON.parse(m[0]); } catch (_) { return JSON.parse(m[0].replace(/"(\w+):\s*(?=[[{"\d]|true|false)/g, '"$1":')); }
@@ -314,7 +310,7 @@ const audit = (env, actor, action, target, detail = '') =>
 
 // Phone numbers, links and @handles are not allowed in requests (no spam/ads through the network).
 function hasContactOrLink(t) {
-  const d = t.replace(/[٠-٩]/g, (x) => '٠١٢٣٤٥٦٧٨٩'.indexOf(x));
+  const d = westernDigits(t);
   return /(https?:\/\/|www\.|t\.me\/|wa\.me\/|\.com\b|\.sa\b)/i.test(d) || /(^|\s)@\w{4,}/.test(d) || /(?:\d[\s-]?){9,}/.test(d);
 }
 
@@ -329,7 +325,7 @@ async function textCheck(env, text) {
   if (!env.AI) return null;
   try {
     const out = await withTimeout(env.AI.run(VISION_MODEL, { messages: [{ role: 'user', content: TEXT_PROMPT + JSON.stringify(text) }], max_tokens: 60, temperature: 0 }), 8000);
-    return parseVerdict(out?.response ?? out?.choices?.[0]?.message?.content);
+    return parseVerdict(out);
   } catch (e) {
     await alertAdmin(env, 'ai_text', 'فحص النصوص بالذكاء الاصطناعي ما يشتغل الحين (النصوص تمشي بدون فحص لين يرجع).');
     return null;
@@ -356,7 +352,7 @@ async function understandRequest(env, text) {
       messages: [{ role: 'user', content: ITEM_PROMPT + JSON.stringify(text) }], max_tokens: 250, temperature: 0,
       chat_template_kwargs: { enable_thinking: false },
     }), 7000);
-    const v = parseVerdict(out?.response ?? out?.choices?.[0]?.message?.content);
+    const v = parseVerdict(out);
     if (v) return v;
   } catch (e) { console.log('item model error', e && e.message); }
   return textCheck(env, text);
@@ -372,7 +368,7 @@ async function giveStrike(env, msg, kind) {
   if (n >= MAX_IMAGE_STRIKES) {
     await blockAccount(env, chatId);
     await send(env, env.ADMIN_ID, `⛔ حظر تلقائي: ${who} — ${chatId} أرسل محتوى غير لائق ${n} مرات (آخرها ${kind}). ما وصل لأي أحد.\nلفك الحظر: /unblock ${chatId}`);
-    return send(env, chatId, '⛔ تم إيقاف حسابك بسبب تكرار إرسال محتوى غير لائق. لو تشوفه خطأ: /support', removeKb);
+    return send(env, chatId, '⛔ أوقفنا حسابك لأنك أرسلت محتوى غير لائق أكثر من مرة. لو تشوفه خطأ: /support', removeKb);
   }
   await send(env, env.ADMIN_ID, `🚫 محتوى غير لائق (${kind}) من ${who} — ${chatId} (إنذار ${n}/${MAX_IMAGE_STRIKES}). ما وصل لأي أحد.`);
   return send(env, chatId, `⚠️ ${kind === 'صورة' ? 'الصورة غير لائقة' : 'الكلام غير لائق'} وما أرسلناه لأحد. هذا إنذار ${n} من ${MAX_IMAGE_STRIKES}، وبعدها يتوقف الحساب.`);
@@ -621,15 +617,15 @@ async function shopLocStep(env, msg, data) {
   const { zone, dist, inside } = await findZone(env, lat, lon);
   if (!inside) {
     return rejectSignup(env, msg, { ...data, lat, lon, dist },
-      'موقعك برا منطقة المحلات المشتركة حاليًا، فما نقدر نسجّل المحل. لو أنت داخل المحل وصار خطأ، أرسل /shop وأنت داخله.',
+      'موقعك برا منطقة المحلات اللي نسجّلها الحين. لو أنت مو في المحل، أرسل /shop وأنت داخله. ولو المحل نفسه برا المنطقة: /support',
       `الموقع برا المنطقة (${(dist / 1000).toFixed(1)} كم عن «${zone.name}»)`);
   }
 
   if (data.dupOf) return openDispute(env, msg, { ...data, lat, lon });
-  const username = msg.from && msg.from.username ? msg.from.username : null;
+  const username = msg.from?.username || null;
   await activateShop(env, chatId, { ...data, lat, lon }, username);
   await clearState(env, chatId);
-  await send(env, chatId, `تم تفعيل محلك «${data.name}» (تقدر توقف مشاركة الموقع الحين)\n\n${SHOP_HELP}`, removeKb);
+  await send(env, chatId, `تفعّل محلك «${data.name}» (تقدر توقف مشاركة الموقع الحين)\n\n${SHOP_HELP}`, removeKb);
   return send(env, env.ADMIN_ID,
     `🏪 محل جديد تفعّل تلقائيًا ✅\n${data.name}${username ? ' (@' + username + ')' : ''}\n📱 +${data.phone}\n` +
     `🪧 اللوحة: ${data.sign_text || '—'}\n📍 ${mapsLink({ lat, lon })} (${dist} م من وسط «${zone.name}»)\nللحظر: /block ${chatId}`);
@@ -641,7 +637,7 @@ async function rejectSignup(env, msg, data, userText, reason) {
   await clearState(env, chatId);
   await addSignupFail(env, chatId);
   await send(env, chatId, `⛔ ${userText}`, removeKb);
-  const username = msg.from && msg.from.username ? msg.from.username : null;
+  const username = msg.from?.username || null;
   const loc = data.lat != null ? `\n📍 ${mapsLink(data)}` : '';
   return send(env, env.ADMIN_ID,
     `🚫 رفض تلقائي لتسجيل محل: ${reason}\n${data.name || ''}${username ? ' (@' + username + ')' : ''} — ${chatId}${data.phone ? '\n📱 +' + data.phone : ''}${loc}`);
@@ -671,7 +667,7 @@ async function reverifyStep(env, msg, me) {
   }
   await env.DB.prepare('UPDATE shops SET verified_at = ?, reverify_due = NULL, asleep = CASE WHEN asleep = 2 THEN 0 ELSE asleep END WHERE chat_id = ?').bind(now(), chatId).run();
   await audit(env, chatId, 'reverified', chatId);
-  return send(env, chatId, '✅ تم تجديد التحقق. (تقدر توقف مشاركة الموقع الحين)');
+  return send(env, chatId, '✅ جددنا التحقق. تقدر توقف مشاركة الموقع الحين.');
 }
 
 async function renameNameStep(env, msg) {
@@ -876,7 +872,9 @@ async function submitRequest(env, { chatId, name, text, photo, item }, answer = 
   return send(env, chatId, `استلمنا طلبك #${reqId} ووصل لـ ${sent} محل. إذا رد أحد بنرسل لك السعر والموقع هنا.${night}`);
 }
 
-const latinDigits = (t) => String(t || '').replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/٫/g, '.').replace(/(\d)[,٬](?=\d{3})/g, '$1');
+const westernDigits = (t) => String(t || '').replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+// Also drops thousands separators: ١٬٢٠٠ -> 1200
+const latinDigits = (t) => westernDigits(t).replace(/٫/g, '.').replace(/(\d)[,٬](?=\d{3})/g, '$1');
 
 // Price in riyals, or null. A number next to «ريال» wins over other numbers in the text.
 function parsePrice(raw) {
@@ -902,7 +900,7 @@ async function recordOffer(env, shopId, reqId, available, price) {
   const req = await getRequest(env, reqId);
   if (!req) return send(env, shopId, 'الطلب هذا ما عاد موجود.');
   const shop = await getShop(env, shopId);
-  if (!shop || shop.status !== 'active') return send(env, shopId, 'حسابك كمحل غير مفعّل.');
+  if (!shop || shop.status !== 'active') return send(env, shopId, 'محلك مو مفعّل.');
 
   const existing = await env.DB.prepare('SELECT id FROM offers WHERE request_id = ? AND shop_id = ?').bind(reqId, shopId).first();
   if (existing) return send(env, shopId, `رديت على الطلب #${reqId} قبل.`);
@@ -1087,7 +1085,7 @@ async function handleCallback(env, cq) {
     await answer('تم');
     const who = fullName(cq.from) || chatId;
     await deleteAccount(env, chatId, who);
-    return send(env, chatId, 'تم حذف حسابك وبياناتك ✅', removeKb);
+    return send(env, chatId, 'حذفنا حسابك وبياناتك ✅', removeKb);
   }
 
   if (['za', 'zs', 'zr', 'zd'].includes(action) && isAdmin(env, chatId)) {
@@ -1172,7 +1170,7 @@ async function handleCallback(env, cq) {
 
   if (action === 'y' || action === 'n') {
     const req = await getRequest(env, id);
-    if (!req) { await answer('الطلب غير موجود'); return; }
+    if (!req) { await answer('الطلب ما عاد موجود'); return; }
     if (req.status === 'closed') { await answer('الطلب انتهى'); await clearButtons(); return; }
     await clearButtons();
     if (action === 'n') { await answer('تمام'); return recordOffer(env, chatId, id, 0, null); }
@@ -1223,8 +1221,8 @@ async function handleCallback(env, cq) {
     if (old) await env.DB.prepare("UPDATE shops SET status = 'blocked' WHERE chat_id = ?").bind(c.dupOf).run();
     await activateShop(env, id, c, c.username || null);
     await answer('تم النقل');
-    await send(env, id, `تم تفعيل محلك «${c.name}»\n\n${SHOP_HELP}`);
-    if (old) await send(env, c.dupOf, `تم إيقاف تسجيل «${old.name}» بعد مراجعة اعتراض من صاحب المحل. لو تشوفه خطأ: /support`);
+    await send(env, id, `تفعّل محلك «${c.name}»\n\n${SHOP_HELP}`);
+    if (old) await send(env, c.dupOf, `أوقفنا تسجيل «${old.name}» بعد مراجعة اعتراض عليه. لو تشوفه خطأ: /support`);
     return send(env, chatId, `2️⃣ نقلت «${c.name}» لصاحب الاعتراض، وأوقفت الحساب القديم.`);
   }
 
@@ -1355,7 +1353,7 @@ async function handleAdminCommand(env, chatId, text) {
     const rows = (await db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM offers o WHERE o.shop_id = s.chat_id) AS replies
       FROM shops s ORDER BY status, created_at`).all()).results;
     if (!rows.length) { await send(env, chatId, 'ما فيه محلات مسجّلة للحين. أرسل للمحلات رابط البوت مع /shop'); return true; }
-    const icon = (s) => s.status !== 'active' ? '🔴' : !s.phone ? '⚠️' : s.asleep ? '💤' : s.paused_until > now() ? '⏸' : '🟢';
+    const icon = (s) => s.status !== 'active' ? '🔴' : s.asleep ? '💤' : s.paused_until > now() ? '⏸' : '🟢';
     const lines = rows.map((s) => `${icon(s)} ${s.name} — ${s.replies} رد${s.misses ? ` (${s.misses} ما صدقت)` : ''} — ${s.chat_id}${s.phone ? ' — +' + s.phone : ''}`);
     await send(env, chatId, lines.join('\n').slice(0, 4000));
     return true;
@@ -1386,7 +1384,7 @@ async function handleAdminCommand(env, chatId, text) {
     if (!id) { await send(env, chatId, 'اكتب الرقم بعد الأمر، مثل: /block 123456 (الأرقام تطلع في /shops)'); return true; }
     const shop = await getShop(env, id);
     if (unblock) {
-      if (!shop) { await send(env, chatId, 'غير موجود.'); return true; }
+      if (!shop) { await send(env, chatId, 'ما لقيت هالحساب.'); return true; }
       if (shop.phone) await db.prepare("UPDATE shops SET status = 'active' WHERE chat_id = ?").bind(id).run();
       else await db.prepare('DELETE FROM shops WHERE chat_id = ?').bind(id).run(); // was a blocked customer, not a shop
       await deleteMeta(env, `strike:${id}`);
@@ -1401,7 +1399,7 @@ async function handleAdminCommand(env, chatId, text) {
   }
   if (text === '/log') {
     const rows = (await db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT 25').all()).results;
-    const t = (x) => new Date((x + 3 * 3600) * 1000).toISOString().slice(5, 16).replace('T', ' ');
+    const t = (x) => riyadh(x).toISOString().slice(5, 16).replace('T', ' ');
     await send(env, chatId, rows.length ? rows.map((r) => `${t(r.at)} ${r.action} ${r.target} ${r.detail || ''}`).join('\n').slice(0, 4000) : 'السجل فاضي.');
     return true;
   }
@@ -1498,7 +1496,6 @@ async function runScheduled(env) {
   }
   await env.DB.prepare('DELETE FROM state WHERE updated_at < ?').bind(now() - STATE_TTL_SEC).run();
   await ensureWebhook(env);
-  await legacyNotice(env);
   await dailyJobs(env);
   await weeklyJob(env);
 }
@@ -1550,19 +1547,10 @@ async function botUsername(env) {
 
 const inviteText = (username) =>
   'السلام عليكم\n' +
-  'عندنا بوت تيليجرام مجاني اسمه «وين احصل للجوالات»: الزبون يطلب القطعة، ويوصلك الطلب على جوالك. عندك؟ تكتب السعر ويجيك الزبون.\n\n' +
+  'عندنا بوت تيليجرام مجاني اسمه «وين احصل للجوالات»: العميل يطلب القطعة، ويوصلك الطلب على جوالك. إذا هي عندك تكتب السعر ويوصله ردّك.\n\n' +
   'سجّل محلك من هنا، وأول شي تشوف طلب تجريبي:\n' +
   `https://t.me/${username}?start=shop\n\n` +
   'جهّز صورة لوحة المحل، وسجّل وأنت داخل المحل.';
-
-// Shops registered before verification existed: tell them once to verify (they stop receiving until then).
-async function legacyNotice(env) {
-  if (await getMeta(env, 'legacy_notice_v1')) return;
-  await setMeta(env, 'legacy_notice_v1', '1');
-  const rows = (await env.DB.prepare("SELECT chat_id FROM shops WHERE status = 'active' AND phone IS NULL").all()).results;
-  for (const r of rows) await send(env, r.chat_id, LEGACY_NOTICE);
-  if (rows.length) await send(env, env.ADMIN_ID, `⚠️ ${rows.length} محل مسجّل قبل نظام التأكيد. وقفت عنهم الطلبات لين يأكدون بـ /shop (وصلتهم رسالة).`);
-}
 
 const riyadh = (t = now()) => new Date((t + 3 * 3600) * 1000);
 

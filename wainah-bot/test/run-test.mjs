@@ -82,7 +82,7 @@ for (const [id, name, phone] of [[101, 'محل أ', '+966501111111'], [102, 'م�
   await msg(id, photo('sign' + id));
   assert.match(last(id).text, /الموقع المباشر/);
   await msg(id, live(26.43, 50.1));
-  assert.match(last(id).text, /تم تفعيل محلك/);
+  assert.match(last(id).text, /تفعّل محلك/);
 }
 assert.match(last(1).text, /تفعّل تلقائيًا/);
 assert.match(last(1).text, /\/block 102/);
@@ -193,7 +193,7 @@ await msg(306, { text: '/claim' }); await msg(306, { text: 'محل ب' }); await
 verdicts.sign306 = goodSign('محل ب'); await msg(306, photo('sign306')); await msg(306, live(26.43, 50.1));
 await cb(1, 'dt:306');
 assert.equal(status(306), 'active'); assert.equal(status(102), 'blocked');
-assert.match(last(102).text, /تم إيقاف تسجيل/);
+assert.match(last(102).text, /أوقفنا تسجيل/);
 await msg(1, { text: '/unblock 102' });
 assert.equal(status(102), 'active');
 await msg(1, { text: '/block 306' }); // keep the rest of the scenario at 2 shops
@@ -274,7 +274,7 @@ await msg(600, photo('down1'));
 assert.match(last(600).text, /ما قدرنا نفحص/);
 verdicts.bad2 = { inappropriate: true, phone_related: true };
 await msg(600, photo('bad2'));
-assert.match(last(600).text, /إيقاف حسابك/);
+assert.match(last(600).text, /أوقفنا حسابك/);
 assert.equal(status(600), 'blocked');
 assert.equal(shopPhotos(), before, 'no bad photo reached a shop');
 await msg(600, { text: 'شاحن' });
@@ -389,7 +389,7 @@ assert.match(last(101).text, /موقع ثابت|المباشر/);
 await msg(101, live(26.44, 50.1)); // ~1.1 km away from the shop
 assert.match(last(101).text, /ما تطابق/);
 await msg(101, live(26.4301, 50.1001));
-assert.match(last(101).text, /تم تجديد التحقق/);
+assert.match(last(101).text, /جددنا التحقق/);
 assert.equal(sh(101).asleep, 0); assert.equal(sh(101).reverify_due, null);
 
 // ---------- /rename with a new sign
@@ -414,13 +414,6 @@ assert.match(last(1).text, /حذف حسابه/);
 await msg(102, { text: '/delete' }); await cb(102, 'del:0'); assert.ok(sh(102));
 const blockedId = 306; await cb(blockedId, 'del:1'); assert.equal(status(blockedId), 'blocked'); assert.equal(sh(blockedId).phone, null);
 await cb(101, 'del:1'); assert.equal(sh(101), undefined);
-// shops from before verification: stop receiving and get told once
-sqlite.prepare("INSERT INTO shops (chat_id, name, status, created_at) VALUES (950, 'قديم', 'active', 1)").run();
-sqlite.exec("DELETE FROM meta WHERE key='legacy_notice_v1'"); await runScheduled(env); await runScheduled(env);
-assert.equal(to(950).filter((c) => /يحتاج تأكيد/.test(c.text || '')).length, 1);
-await msg(903, { text: 'كفر ايفون 15' });
-assert.equal(to(950).filter((c) => /طلب #/.test(c.text || c.caption || '')).length, 0);
-await msg(950, { text: '/shop' }); assert.match(last(950).text, /وش اسم المحل/);
 // one model flagging an ordinary photo is not enough for a strike
 verdicts.fp = (m) => ({ inappropriate: /mistral/.test(m), phone_related: false });
 sqlite.exec("DELETE FROM meta WHERE key LIKE 'last_req:%'");
