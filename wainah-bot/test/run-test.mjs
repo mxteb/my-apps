@@ -417,7 +417,7 @@ await cb(101, 'del:1'); assert.equal(sh(101), undefined);
 // shops from before verification: stop receiving and get told once
 sqlite.prepare("INSERT INTO shops (chat_id, name, status, created_at) VALUES (950, 'قديم', 'active', 1)").run();
 sqlite.exec("DELETE FROM meta WHERE key='legacy_notice_v1'"); await runScheduled(env); await runScheduled(env);
-assert.equal(to(950).filter((c) => /تحديث مهم/.test(c.text || '')).length, 1);
+assert.equal(to(950).filter((c) => /يحتاج تأكيد/.test(c.text || '')).length, 1);
 await msg(903, { text: 'كفر ايفون 15' });
 assert.equal(to(950).filter((c) => /طلب #/.test(c.text || c.caption || '')).length, 0);
 await msg(950, { text: '/shop' }); assert.match(last(950).text, /وش اسم المحل/);
@@ -508,7 +508,7 @@ await cb(1002, `hk:${oB}`); assert.ok(to(2010).some((c) => /أكّد الحجز/
 tick(3700); await runScheduled(env);
 assert.ok(to(1002).some((c) => /انتهى وقت حجز/.test(c.text || ""))); assert.equal(sqlite.prepare('SELECT hold_status h FROM offers WHERE id=?').get(oB).h, 'expired');
 await cb(2010, `bk:${oA}`); await cb(1001, `hd:${oA}`);
-assert.ok(to(2010).some((c) => /خلصت 😔 شوف/.test(c.text || ''))); assert.ok(!/عالم س/.test(lastText(2010)));
+assert.ok(to(2010).some((c) => /خلصت\. باقي العروض/.test(c.text || ''))); assert.ok(!/عالم س/.test(lastText(2010)));
 await cb(2010, `bk:${oB}`); await cb(1002, `hd:${oB}`); assert.match(lastText(2010), /ما بقى عرض/);
 assert.equal(sqlite.prepare('SELECT status s FROM requests WHERE id=?').get(q1).s, 'open');
 
